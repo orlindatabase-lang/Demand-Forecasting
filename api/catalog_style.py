@@ -86,8 +86,13 @@ def _fetch_from_cloudsql() -> tuple[list[dict], list[dict]]:
         for name, tier, approved_image, launch_image in cur.fetchall():
             if not name:
                 continue
-            image_url = approved_image or launch_image or ""
-            styles.append({"name": str(name).strip(), "tier": (tier or "").strip(), "imageUrl": image_url})
+            # /api/style-tiers shows the LAUNCH image (2026-12-04, user-requested:
+            # "use launchImage instead of approvedImage"), the approved one only
+            # when a style has no launch image.
+            launch_url, approved_url = (launch_image or "").strip(), (approved_image or "").strip()
+            styles.append({"name": str(name).strip(), "tier": (tier or "").strip(),
+                           "imageUrl": launch_url or approved_url,
+                           "approvedImage": approved_url, "launchImage": launch_url})
 
         cur.execute(
             'SELECT s.name, h.status, h."createdAt" '

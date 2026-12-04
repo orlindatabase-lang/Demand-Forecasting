@@ -211,7 +211,7 @@ class CatalogStyleImage(BaseModel):
     Cloud SQL's CatalogStyle.forecastStatus) - see api/catalog_style.py."""
     name: str  # Style/DESIGN_NO, e.g. "417-03"
     tier: str  # "T0".."T3"/"T11"/"T12" as found in the source, or "" if unclassified
-    imageUrl: str  # public GCS URL - "" if this Style has neither approvedImage nor launchImage
+    imageUrl: str  # public GCS URL: launchImage, else approvedImage (2026-12-04); "" if neither
 
 
 class CatalogStyleTierGroup(BaseModel):
