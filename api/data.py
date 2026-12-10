@@ -2671,6 +2671,21 @@ def _calendar_chunk_axis(weeks: int) -> list[tuple[date, date]]:
     return chunks
 
 
+def _finish_last_week(chunks: list[tuple[date, date]], covered_end: date, weeks: int) -> tuple[int, date]:
+    """(extra model weeks, last day then covered) needed to complete the report
+    week the forecast window ends in, or that starts the day after (2026-12-10,
+    user-requested: a week must show in Frozen as soon as it is forecast). The
+    13 model weeks ended 14 Mar while Mar W2 is 8-15 Mar, so its cell lacked a
+    day and its freeze waited, though the model already had 15 Mar."""
+    ends = [e for s, e in chunks if s <= covered_end + timedelta(days=1) and e > covered_end]
+    if not ends:
+        return 0, covered_end
+    extra = -(-(max(ends) - covered_end).days // 7)
+    if weeks + extra > _FC_WEEKS:
+        return 0, covered_end   # past the model's own last week
+    return extra, max(ends)
+
+
 
 def _detect_spike_lead_days(event_name: str, hist_start: date) -> int | None:
     """How many days BEFORE ``hist_start`` (a historical Festival/Sale
@@ -3564,6 +3579,10 @@ def _compute_weekly_grid(
     historical_mondays, forecast_mondays = _week_axis(weeks)
     chunks = _calendar_chunk_axis(weeks)
     today = date.today()
+    # Extra model weeks fill the last report week's cell only; the forward
+    # totals and Suggested Production still cover ``weeks`` weeks.
+    extra_weeks, covered_until = (
+        _finish_last_week(chunks, forecast_mondays[-1] + timedelta(days=6), weeks) if forecast_mondays else (0, today))
     cur_chunk = next((c for c in chunks if c[0] <= today <= c[1]), None)
 
     months_map: dict[str, list[tuple[date, date]]] = {}
@@ -3643,6 +3662,10 @@ def _compute_weekly_grid(
         built.append((key, sku_count, len(group_styles[key]), forecast, historical, festival_boosted))
         week_qty: dict[str, float] = {p.date: float(p.forecast) for p in historical}
         week_qty.update({p.date: float(p.qty) for p in forecast})
+        if extra_weeks:
+            longer, _ = _build_week_points(weeks + extra_weeks, naive_week, wk_actual, series, model_hist)
+            for p in longer:
+                week_qty.setdefault(p.date, float(p.qty))
         week_qty_by_key[key] = week_qty
 
     built.sort(
@@ -3668,7 +3691,10 @@ def _compute_weekly_grid(
         chunk_parts.append((c_start.isoformat(), list(parts.items())))
     live_cells = {
         item[0]: {
-            c_iso: round(sum(week_qty_by_key[item[0]].get(m_iso, 0.0) * n / 7.0 for m_iso, n in parts))
+            # A week past covered_until has no forecast yet: 0, not the part
+            # of it the extra model weeks happen to reach.
+            c_iso: 0 if c_iso > covered_until.isoformat() else round(
+                sum(week_qty_by_key[item[0]].get(m_iso, 0.0) * n / 7.0 for m_iso, n in parts))
             for c_iso, parts in chunk_parts
         }
         for item in built
@@ -3708,7 +3734,7 @@ def _compute_weekly_grid(
             f"grid:{group_by}", live_cells, {c_start.isoformat(): c_end for c_start, c_end in chunks}, today,
             # Last day the model forecasts: a week past it reads 0 and must not
             # be frozen yet (2026-11-23, user-reported: Feb W2 frozen at 0).
-            covered_until=(forecast_mondays[-1] + timedelta(days=6)) if forecast_mondays else today,
+            covered_until=covered_until,
         )
         start_cells = forecast_freeze.start_values(f"grid:{group_by}")
         snap_cells, frozen_on, frozen_until = forecast_freeze.frozen_values(f"grid:{group_by}")

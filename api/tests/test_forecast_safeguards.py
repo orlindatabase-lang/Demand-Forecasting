@@ -149,3 +149,46 @@ def test_robust_runrate_drops_an_unlisted_catalogue_spike(monkeypatch):
 
     assert weekly["A"] == pytest.approx(70.0)
     assert days[-1].date().isoformat() in excluded
+
+
+@pytest.mark.parametrize("today,snapshot,week,expected", [
+    # 13 model weeks end Sun 14 Mar; Mar W2 is 8-15 Mar (2026-12-10, user-reported).
+    (date(2026, 12, 10), date(2026, 12, 9), "2027-03-08", 80),
+    # Tue 15 Dec: Mar W3 (16-23) enters the 3-month window, the 13 weeks end 21 Mar.
+    (date(2026, 12, 15), date(2026, 12, 14), "2027-03-16", 80),
+])
+def test_week_is_complete_and_frozen_as_soon_as_it_is_forecast(monkeypatch, tmp_path, today, snapshot, week, expected):
+    from types import SimpleNamespace as NS
+    import forecast_freeze as ff
+
+    class _Day(date):
+        @classmethod
+        def today(cls):
+            return cls(today.year, today.month, today.day)
+
+    monkeypatch.setattr(data, "date", _Day)
+    monkeypatch.setattr(ff, "_DB", tmp_path / "freeze.sqlite")
+    monkeypatch.setattr(data, "SNAPSHOT_DATE", snapshot)
+    row = NS(skuCode="A-M", designNo="A", subCategory="Kurta", category="Kurta", inventoryQty=100, wipQty=0,
+             launchDate="", daysSinceLaunch=-1)
+    monkeypatch.setattr(data, "PLAN_ROWS", [row])
+    monkeypatch.setattr(data, "PLAN_BY_SKU", {"A-M": row})
+    monkeypatch.setattr(data, "_DAY_ACTUAL_GROSS", {"A-M": {   # 10 a day, as the forecast
+        (snapshot - timedelta(days=i)).isoformat(): 10 for i in range(60)}})
+    monkeypatch.setattr(data.festival, "festival_factor", lambda d: (1.0, None))
+    monkeypatch.setattr(data, "get_festival_outlook",
+                        lambda *a, **k: data.FestivalOutlook(upcomingFestival=None, upcomingSale=None))
+    monkeypatch.setattr(data, "_aggregate_group_series", lambda skus, gross=False: (70.0, {}, [70.0] * 40, {}))
+
+    grid = data._compute_weekly_grid("style", 13, 50)
+    cell = grid.rows[0].cells[week]
+    assert cell.liveForecast == expected          # all 8 days at 10 a day, none missing
+    assert cell.frozenForecast == expected        # shown in Frozen the same day
+    later = [c for w, c in grid.rows[0].cells.items() if w > week]
+    assert all(c.liveForecast == 0 and c.frozenForecast is None for c in later)   # no placeholder frozen
+    assert grid.rows[0].futureForecastTotal == 13 * 70   # Suggested Production still covers 13 weeks
+
+    # The frozen value never changes after that; Latest does.
+    monkeypatch.setattr(data, "_aggregate_group_series", lambda skus, gross=False: (70.0, {}, [140.0] * 40, {}))
+    cell = data._compute_weekly_grid("style", 13, 50).rows[0].cells[week]
+    assert (cell.liveForecast, cell.frozenForecast) == (2 * expected, expected)
