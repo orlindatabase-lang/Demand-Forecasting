@@ -54,6 +54,10 @@ _ATTR_COLS = {
     "Bottom_Color": "BOTCOLOR",
     "Bottom_Fabric": "BOTFABRIC",
     "Bottom Embroidery_Type": "BOTEMB",
+    "Dupatta Type": "DUPTYPE",
+    "Dupatta_Color": "DUPCOLOR",
+    "Dupatta_Fabric": "DUPFABRIC",
+    "Duptta Emboidery_Type": "DUPEMB",
     "Print_Type": "PRINT",
     "NECK STYLE": "NECK",
     "Sleeve Pattern": "SLVPAT",
@@ -75,7 +79,11 @@ _COLOR_COL = "Top_Color"
 # fabric/embroidery/neck style, plus SUB CATEGORY) rather than every
 # descriptive column, to keep the model's added categorical cardinality in
 # check; extend if a wider sweep later shows more of them help.
-FORECAST_ATTR_COLS: tuple[str, ...] = ("SUB CATEGORY", "TOP_Fabric", "Top Emboidery_Type", "NECK STYLE")
+FORECAST_ATTR_COLS: tuple[str, ...] = (
+    "SUB CATEGORY", "TOP_Fabric", "Top Emboidery_Type", "NECK STYLE",
+    # 2026-11-24: the sheet's new dupatta columns (spelled as in the sheet)
+    "Dupatta Type", "Dupatta_Color", "Dupatta_Fabric", "Duptta Emboidery_Type",
+)
 
 _NULL_VALUES = {"", "UNKNOWN", "NOT APPLIED", "NOT_APPLIED", "-", "N/A", "NA", "NONE"}
 
@@ -206,6 +214,15 @@ def _load() -> None:
         _LOADED = True
         return
 
+    global _ISSUES
+    need = [_STYLE_COL, _CATEGORY_COL, *_ATTR_COLS]
+    gone = [c for c in need if c not in df.columns]
+    if gone and _LOADED:
+        # A renamed / deleted column would silently blank an attribute for every style.
+        print(f"[design_attributes] {_CSV_PATH.name} lacks {gone}; keeping the sheet loaded before", file=sys.stderr)
+        _ISSUES = [("error", "SKU master columns missing", f"{', '.join(gone)} not found in {_CSV_PATH.name}.")]
+        return
+    _ISSUES = _check_master(df, gone)
     df = df.drop_duplicates(subset=[_STYLE_COL], keep="first")
 
     attrs: dict[str, set[str]] = {}
@@ -253,7 +270,9 @@ def _load() -> None:
         for col in FORECAST_ATTR_COLS:
             v = sub_raw if col == _SUBCAT_COL else _clean_display(row.get(col))
             if v:
-                fa[col] = v
+                # New columns: one value whatever the capitals ("SILK" / "Silk").
+                # The older ones keep the sheet's spelling.
+                fa[col] = v.upper() if col.startswith(("Dupatta", "Duptta")) else v
         if fa:
             forecast_attrs[style] = fa
         if toks:
@@ -280,6 +299,43 @@ def _load() -> None:
           f"{len(neighbors)} with >=1 neighbor, {len(subcategory)} with a SUB CATEGORY, "
           f"{len(color)} with a color, {len(forecast_attrs)} with >=1 forecast-model attribute",
           file=sys.stderr)
+
+
+_ISSUES: list[tuple[str, str, str]] = []
+_ROWCOUNT_FILE = Path(__file__).resolve().parent / ".cache" / "sku_master_rows.json"
+
+
+def _check_master(df, gone: list[str]) -> list[tuple[str, str, str]]:
+    """(level, title, detail) problems of the sheet: missing columns,
+    duplicate styles, styles removed since the last load."""
+    import json
+    out: list[tuple[str, str, str]] = []
+    if gone:
+        out.append(("error", "SKU master columns missing", f"{', '.join(gone)} not found in {_CSV_PATH.name}."))
+    keys = df[_STYLE_COL].dropna().astype(str).str.strip().str.upper() if _STYLE_COL in df.columns else None
+    if keys is None:
+        return out
+    dup = sorted(set(keys[keys.duplicated()]))
+    if dup:
+        out.append(("info", f"{len(dup)} style(s) listed twice in the SKU master",
+                    f"{', '.join(dup[:8])}: only the first row is used."))
+    try:
+        before = set(json.loads(_ROWCOUNT_FILE.read_text())) if _ROWCOUNT_FILE.exists() else set()
+        removed = sorted(before - set(keys))
+        if removed:
+            out.append(("warning", f"{len(removed)} style(s) removed from the SKU master",
+                        f"{', '.join(removed[:10])}. Confirm this was intended."))
+        _ROWCOUNT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _ROWCOUNT_FILE.write_text(json.dumps(sorted(set(keys))))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[design_attributes] row check failed: {exc!r}", file=sys.stderr)
+    return out
+
+
+def master_issues() -> list[tuple[str, str, str]]:
+    """Problems found when the sheet was loaded (data.data_health())."""
+    _ensure_loaded()
+    return list(_ISSUES)
 
 
 def _ensure_loaded() -> None:

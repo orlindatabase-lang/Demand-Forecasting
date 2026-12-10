@@ -24,14 +24,13 @@ import os
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pandas as pd
 
 # Settings come from the environment (Cloud Run) or api/.env (local); a real
 # environment variable always wins over the file.
 try:
-    from pathlib import Path
-
     from dotenv import load_dotenv
     load_dotenv(Path(__file__).resolve().parent / ".env")
 except ImportError:
@@ -113,7 +112,45 @@ _UNAVAILABLE_VIEWS: dict[str, float] = {}
 _UNAVAILABLE_TTL_S = 15 * 60
 
 
-def fetch_erp_view(
+MIN_SALES_COMPLETENESS = float(os.getenv("MIN_SALES_COMPLETENESS", "0.995"))
+# Last good copy of each ERP view (2026-11-24): a failed call used to become
+# stock / WIP = 0, which makes the suggested production too high. The copy is
+# used instead, for at most ERP_STALE_DAYS, and reported by data_health().
+ERP_STALE_DAYS = int(os.getenv("ERP_STALE_DAYS", "3"))
+STALE_VIEWS: dict[str, float] = {}   # view -> when its served copy was fetched
+
+
+class IncompleteSalesError(RuntimeError):
+    """The sales download is missing rows even after the retry."""
+
+
+def _erp_copy(view_name: str):
+    return Path(__file__).resolve().parent / ".cache" / f"erp_{view_name}.lastgood"
+
+
+def fetch_erp_view(view_name: str, **kw) -> pd.DataFrame:
+    """One ERP view (see _fetch_erp_view_now()); its last good copy when the
+    ERP fails. Views served from a copy are listed in STALE_VIEWS."""
+    df = _fetch_erp_view_now(view_name, **kw)
+    path = _erp_copy(view_name)
+    try:
+        if not df.empty:
+            STALE_VIEWS.pop(view_name, None)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            df.to_pickle(tmp, compression=None)
+            os.replace(tmp, path)
+            return df
+        if path.exists() and time.time() - path.stat().st_mtime <= ERP_STALE_DAYS * 86400:
+            STALE_VIEWS[view_name] = path.stat().st_mtime
+            print(f"[live_source] {view_name}: using the copy from {time.ctime(path.stat().st_mtime)}")
+            return pd.read_pickle(path, compression=None)
+    except Exception as exc:  # noqa: BLE001 - the copy is only a fallback
+        print(f"[live_source] {view_name}: last-good copy failed ({exc!r})")
+    return df
+
+
+def _fetch_erp_view_now(
     view_name: str,
     url: str | None = None,
     timeout: int | None = None,
@@ -293,8 +330,13 @@ def fetch_sales_bigquery() -> pd.DataFrame:
                   f"— retrying via REST row iterator", flush=True)
             df = client.query(query).to_dataframe(create_bqstorage_client=False)
             if len(df) != expected_n:
-                print(f"[live_source] retry still short: {len(df):,}/{expected_n:,} rows — proceeding anyway",
-                      flush=True)
+                print(f"[live_source] retry still short: {len(df):,}/{expected_n:,} rows", flush=True)
+        # 2026-11-24: a short download used to be served (and trained on)
+        # anyway. Raising keeps the data already being served.
+        if len(df) < expected_n * MIN_SALES_COMPLETENESS:
+            raise IncompleteSalesError(f"{len(df):,} of {expected_n:,} sales rows downloaded")
+    except IncompleteSalesError:
+        raise
     except Exception as exc:  # noqa: BLE001 — the count check itself must never block startup
         print(f"[live_source] sales row-count sanity check failed ({exc!r}) — skipping", flush=True)
 
@@ -507,6 +549,8 @@ def assemble() -> pd.DataFrame:
     else:
         print("[live_source] planning view unavailable; WIP defaults to 0")
         LAST_LOAD["wip_ok"] = False
+    if VIEW_PLANNING in STALE_VIEWS:   # real but old: never logged as today's stock
+        LAST_LOAD["wip_ok"], LAST_LOAD["wip_stale"] = False, True
         wip = pd.DataFrame(columns=["_design", "_size", "TOTAL_WIP_QTY"])
 
     # 4) Pending pieces (inventory view), aggregated by design+size ----------- #
@@ -529,6 +573,8 @@ def assemble() -> pd.DataFrame:
     else:
         print("[live_source] inventory view unavailable; PENDING defaults to 0")
         LAST_LOAD["stock_ok"] = False
+    if VIEW_INVENTORY in STALE_VIEWS:
+        LAST_LOAD["stock_ok"], LAST_LOAD["stock_stale"] = False, True
         pend = pd.DataFrame(columns=["_design", "_size", "PENDING_QTY_PIECES"])
 
     # 5) Join WIP + pending onto the sales panel ------------------------------ #

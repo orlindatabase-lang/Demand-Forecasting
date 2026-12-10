@@ -365,10 +365,24 @@ function toWeekStart(data: WeeklyGridResponse): WeeklyGridResponse {
   const rows = data.rows.map((r) => {
     const cells = Object.fromEntries(Object.entries(r.cells).map(([k, c]) => [k, swap(c)]));
     const monthForecastTotal = monthTotals(cells);
-    return { ...r, cells, monthForecastTotal, grandForecastTotal: Object.values(monthForecastTotal).reduce((a, b) => a + b, 0) };
+    return {
+      ...r,
+      cells,
+      monthForecastTotal,
+      grandForecastTotal: Object.values(monthForecastTotal).reduce((a, b) => a + b, 0),
+      // Suggested Production follows the switch too (2026-11-26, user-requested).
+      futureForecastTotal: r.frozenFutureForecastTotal ?? r.futureForecastTotal,
+      suggestedProduction: r.frozenSuggestedProduction ?? r.suggestedProduction,
+    };
   });
   const tCells = Object.fromEntries(Object.entries(data.weeklyTotals.cells).map(([k, c]) => [k, swap(c)]));
-  return { ...data, rows, weeklyTotals: { ...data.weeklyTotals, cells: tCells, monthForecastTotal: monthTotals(tCells) } };
+  return {
+    ...data,
+    rows,
+    totalForecast: data.totalFrozenForecast ?? data.totalForecast,
+    totalSuggestedProduction: data.totalFrozenSuggestedProduction ?? data.totalSuggestedProduction,
+    weeklyTotals: { ...data.weeklyTotals, cells: tCells, monthForecastTotal: monthTotals(tCells) },
+  };
 }
 
 // One marketplace's actual Gross Sale for one week (2026-09-16,

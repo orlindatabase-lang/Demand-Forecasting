@@ -82,7 +82,17 @@ STYLE_ONLY = FORECAST_LEVEL != "both"
 # festival multiplier on the run-rate only beat 0.25 with it on both -
 # weekly-total error 27.5% -> 22.7%, Sub Category 36.2% -> 31.8%, style
 # 62.5% -> 61.0%, bias +5.3% -> -1.4%. Was 0.25.
-FORECAST_BLEND = float(os.getenv("FORECAST_BLEND", "0.5"))
+# 2026-11-24 (user-approved, with the new smooth run-rate; 7 cutoffs Apr-Oct
+# 2026): 0.25 against 0.5 - style accuracy 51.1% -> 55.4% (4 weeks), 47.0% ->
+# 49.4% (13 weeks); company total 83.3% -> 82.2% and 79.5% -> 79.2%. Was 0.5.
+# 2026-11-26 (user-approved; tools/backtest_latest.py, 66 calendar weeks
+# Jul 2025 - Nov 2026, current smooth run-rate, weight chosen on the first
+# half and checked on the second): Style accuracy 56.8% (0.25) -> 59.4% (0.1)
+# -> 60.1% (0); company 80.7% -> 83.1% -> 83.8%. On the 13-week Style totals
+# (scored_2026-11-24_roll_base, 3 full cutoffs) 0.1 was best: 42.9% -> 43.8%.
+# Was 0.25. The 13-week totals were 31% short going into the festive season
+# at EVERY weight - the blend cannot fix that, see festival.py.
+FORECAST_BLEND = float(os.getenv("FORECAST_BLEND", "0.1"))
 # Apply the festival / sale multiplier to the run-rate part only (default) -
 # the model already learns events from its festival features, and multiplying
 # its output again double-counted them (sale weeks +34% with the model alone).
@@ -106,6 +116,13 @@ RUNRATE_WEEKS = RUNRATE_DAYS / 7.0
 # remains useful signal, whereas an all-catalogue flash sale otherwise lifts
 # almost every SKU's naive component together.
 RUNRATE_SPIKE_RATIO = float(os.getenv("RUNRATE_SPIKE_RATIO", "2.0"))
+# "smooth" (2026-11-24): every day counts, recent days more (half-life
+# RUNRATE_HALFLIFE_DAYS), each divided by its own festival multiplier. Over 47
+# past dates it beat the event-day-excluding average ("clean") 59.6% vs 46.7%
+# one week ahead (Style), and has no jump when the clean-day count crosses
+# RUNRATE_MIN_CLEAN_DAYS (2026-11-22: 67.6k/week vs 50.8k).
+RUNRATE_MODE = os.getenv("RUNRATE_MODE", "smooth").strip().lower()
+RUNRATE_HALFLIFE_DAYS = float(os.getenv("RUNRATE_HALFLIFE_DAYS", "7"))
 RUNRATE_MIN_CLEAN_DAYS = int(os.getenv("RUNRATE_MIN_CLEAN_DAYS", "21"))
 # The high-side normal quantile used for a production target.  P50 remains
 # the published demand forecast; P80 is used only for replenishment coverage.
@@ -333,6 +350,90 @@ def _build_plan() -> tuple[list[PlanRow], list[dict]]:
     return rows, facts
 
 
+# The newest complete live load (2026-11-24). Used when the live source fails
+# at startup, instead of the repo CSV (which ends 2026-08-21).
+_LAST_GOOD_FILE = Path(__file__).resolve().parent / ".cache" / "last_good_source.parquet"
+
+
+def _save_last_good(df) -> None:
+    import pandas as pd
+    try:
+        out = df.copy()
+        for c in out.columns:
+            if out[c].dtype == object:   # mixed types (str / None / Decimal) in one column
+                num = pd.to_numeric(out[c], errors="coerce")
+                out[c] = num if num.notna().sum() == out[c].notna().sum() and c in (
+                    "qty", "total", "settlement_amount", "promo_discount") else out[c].astype("string")
+        tmp = _LAST_GOOD_FILE.with_suffix(".tmp")
+        _LAST_GOOD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        out.to_parquet(tmp, index=False)
+        os.replace(tmp, _LAST_GOOD_FILE)
+    except Exception as exc:  # noqa: BLE001 - only a fallback copy
+        print(f"[data] last good load not saved ({exc!r})", file=sys.stderr)
+
+
+# A main sales source with (almost) no orders on the latest day means its feed is
+# late, not that demand stopped (2026-11-25: no OMS orders for 24 Nov - the day
+# counted as 483 units instead of ~4,700 and cut the run-rate by ~8%). Such days
+# are left out until the orders arrive. The quietest real OMS day since March
+# 2025 was 0.25 of its 28-day median.
+MAIN_SOURCE_SHARE = 0.20        # of the source's last weeks' units
+INCOMPLETE_DAY_RATIO = 0.15     # of the source's own 28-day median
+INCOMPLETE_MAX_DAYS = 3         # a longer gap is kept in (and still reported)
+_INCOMPLETE_DAYS: list[tuple[str, str, int, int]] = []   # (day, source, units, normal)
+_INCOMPLETE_TRIMMED = False
+
+
+def _find_incomplete_days(df, today: date | None = None) -> list[tuple[str, str, int, int]]:
+    """The latest days (newest first, unbroken) on which a main sales source
+    has almost no units."""
+    import pandas as pd
+
+    if "source" not in df.columns:
+        return []
+    day = pd.to_datetime(df["order_date"], errors="coerce").dt.normalize()
+    end = pd.Timestamp(today or date.today())
+    day = day[(day <= end) & df["product_sku_code"].notna()]
+    if day.empty:
+        return []
+    last = day.max()
+    day = day[day > last - pd.Timedelta(days=60)]
+    rows = df.loc[day.index]
+    units = rows["qty"].groupby([day, rows["source"].astype(str)]).sum().unstack(fill_value=0)
+    units = units.reindex(pd.date_range(last - pd.Timedelta(days=59), last), fill_value=0)
+    out: list[tuple[str, str, int, int]] = []
+    for d in reversed(units.index[36:]):
+        base = units.loc[d - pd.Timedelta(days=35):d - pd.Timedelta(days=8)]
+        total = float(base.to_numpy().sum())
+        found = [(d.date().isoformat(), s, int(units.at[d, s]), int(base[s].median()))
+                 for s in units.columns
+                 if total > 0 and base[s].sum() >= MAIN_SOURCE_SHARE * total
+                 and units.at[d, s] < INCOMPLETE_DAY_RATIO * base[s].median()]
+        if not found:
+            break
+        out += found
+    return out
+
+
+def _drop_incomplete_days(df):
+    """``df`` without the latest days a main sales source has not delivered."""
+    import pandas as pd
+
+    global _INCOMPLETE_DAYS, _INCOMPLETE_TRIMMED
+    _INCOMPLETE_DAYS = _find_incomplete_days(df)
+    _INCOMPLETE_TRIMMED = False
+    days = sorted({d for d, *_ in _INCOMPLETE_DAYS})
+    if not days:
+        return df
+    print("[data] incomplete sales: " + "; ".join(
+        f"{s} {d} {u:,} units (normal {n:,})" for d, s, u, n in _INCOMPLETE_DAYS), file=sys.stderr)
+    if len(days) > INCOMPLETE_MAX_DAYS:
+        return df
+    _INCOMPLETE_TRIMMED = True
+    od = pd.to_datetime(df["order_date"], errors="coerce").dt.normalize()
+    return df[~((od >= pd.Timestamp(days[0])) & (od <= pd.Timestamp(days[-1])))].reset_index(drop=True)
+
+
 def _source_dataframe():
     """Return the merged order history as a DataFrame.
 
@@ -350,13 +451,34 @@ def _source_dataframe():
             df = live_source.assemble()
             df["order_date"] = pd.to_datetime(df["order_date"], errors="coerce")
             print(f"[data] live source: {len(df):,} rows fetched", file=sys.stderr)
-            return df
+            _save_last_good(df)
+            return _drop_incomplete_days(df)
         except Exception as exc:  # noqa: BLE001
-            print(f"[data] live fetch failed ({exc!r}); falling back to CSV", file=sys.stderr)
+            if PLAN_ROWS and _SOURCE_DF is not None:
+                raise   # rebuild() keeps the data already being served
+            print(f"[data] live fetch failed ({exc!r}); falling back to the last good load", file=sys.stderr)
+            try:
+                df = pd.read_parquet(_LAST_GOOD_FILE)
+                _LOADED_FROM = "last-good"
+                return _drop_incomplete_days(df)
+            except Exception as exc2:  # noqa: BLE001
+                print(f"[data] no last good load ({exc2!r}); falling back to CSV", file=sys.stderr)
             _LOADED_FROM = "csv-fallback"
 
     cols = [c for c in _FULL_COLS]  # read what both the plan and forecaster need
     return pd.read_csv(DATA_FILE, usecols=lambda c: c in cols, parse_dates=["order_date"])
+
+
+def _running_pace_days(snap: date, lookback: int = 28) -> list[str]:
+    """The days the running week's pace is taken from: the last
+    RUNNING_WEEK_PACE_DAYS days up to ``snap`` that are not festival / sale
+    days (looking back at most ``lookback`` days); the plain last
+    RUNNING_WEEK_PACE_DAYS days when there are fewer quiet ones."""
+    quiet = [snap - timedelta(days=i) for i in range(lookback)
+             if not festival_calendar.is_event_day(snap - timedelta(days=i))][:RUNNING_WEEK_PACE_DAYS]
+    if len(quiet) < RUNNING_WEEK_PACE_DAYS:
+        quiet = [snap - timedelta(days=i) for i in range(RUNNING_WEEK_PACE_DAYS)]
+    return [d.isoformat() for d in quiet]
 
 
 def _forecast_week_start(snap_date: date, w: int) -> date:
@@ -378,6 +500,73 @@ def _week_festival(week_start: date) -> tuple[float, str | None]:
     return total / 7, (max(counts, key=counts.get) if counts else None)
 
 
+# Strength of the Diwali-aligned season build-up on the forecast (see
+# festival.season_ramp): the multiplier is ramp ** SEASON_RAMP_K. 0 = off.
+# 2026-11-26 (user-approved; tools/backtest_report.py, 8 cutoffs Jul-Oct 2026,
+# blend 0.1, scored_2026-11-26_season_k0 / _k0.5): a stronger ramp gets the
+# season's TOTAL right but places it in single weeks less well -
+#   k     Style weekly 1-4 / 5-13   Style 13-wk total  13-wk bias  company 13-wk
+#   0        50.6% / 36.1%              48.5%           -24.0%        76.0%
+#   0.25     50.1% / 35.6%              50.8%           -15.6%        84.4%
+#   0.5      48.2% / 32.6%              52.1%            -5.4%        91.9%
+# 0.25: most of the 13-week gain (what Suggested Production uses) for ~0.5 pt
+# week by week. Raise it if production totals matter more than weekly cells.
+SEASON_RAMP_K = float(os.getenv("SEASON_RAMP_K", "0.25"))
+# Strength when the ramp is BELOW 1 (the level falls: after the Diwali peak).
+# 2026-11-27 (user-requested "post-Diwali decay"; tools/backtest_latest.py
+# from 2025-05-01, 74 calendar weeks, latest_styles_may_baseline.parquet,
+# rescored exactly): the weeks from Diwali-7 to Diwali+21 were over-forecast
+# +14% because the run-rate still carries the pre-Diwali peak -
+#   down k   Diwali weeks acc / bias   all Style acc   company acc
+#   0.25        46.3% / +14.0%            59.8%           84.2%
+#   0.5         47.5% / +10.1%            59.8%           84.3%
+#   1.0         48.7% /  +3.5%            59.8%           84.5%
+#   1.25        48.7% /  +0.7%            59.8%           84.5%
+# 1.0 = the curve's own drop, undamped. Fitting the curve on festival-divided
+# sales or with 7-day smoothing was tried and was no better (rejected).
+SEASON_RAMP_K_DOWN = float(os.getenv("SEASON_RAMP_K_DOWN", "1.0"))
+
+
+def _forecast_mult(as_of: date, week_start: date) -> float:
+    """The multiplier a FORECAST of ``week_start`` made with data through
+    ``as_of`` applies to the run-rate: the week's festival / sale effect
+    times the festive-season build-up (or post-peak fall) between now and
+    then. SEASON_RAMP_K = 0 turns the season ramp off both ways."""
+    mult = _week_festival(week_start)[0]
+    if SEASON_RAMP_K:
+        ramp = festival.season_ramp(as_of, week_start)
+        mult *= ramp ** (SEASON_RAMP_K if ramp >= 1.0 else SEASON_RAMP_K_DOWN)
+    return mult
+
+
+def _smooth_runrate(gross_sales, snap: "pd.Timestamp", id_col: str):
+    """Weekly run-rate per item: the last RUNRATE_DAYS days, recency-weighted,
+    each day's units divided by that day's festival multiplier (the caller
+    multiplies the target week's multiplier back in). Returns (weekly, [])."""
+    import pandas as pd
+
+    snap = pd.Timestamp(snap).normalize()
+    lo = snap - pd.Timedelta(days=RUNRATE_DAYS - 1)
+    day = pd.to_datetime(gross_sales["order_date"]).dt.normalize()
+    keep = (day >= lo) & (day <= snap)
+    if not keep.any():
+        return pd.Series(dtype="float64"), []
+    days = pd.date_range(lo, snap)
+    weight = pd.Series([0.5 ** ((snap - d).days / RUNRATE_HALFLIFE_DAYS) for d in days], index=days)
+    per_unit = 1.0 / pd.Series([festival.festival_factor(d.date())[0] for d in days], index=days)
+    # An isolated catalogue-wide spike with no calendar event counts as a
+    # normal day: scaled to the median of the 28 days around it. A plateau
+    # of several weeks raises that median too, so it is kept.
+    qty = gross_sales.loc[keep, "qty"].astype("float64")
+    total = qty.groupby(day[keep]).sum().reindex(days, fill_value=0.0) * per_unit
+    normal = total.rolling(28, min_periods=7, center=True).median().clip(lower=1.0)
+    spike = total > normal * RUNRATE_SPIKE_RATIO
+    per_unit = per_unit.where(~spike, per_unit * normal / total.clip(lower=1.0))
+    units = qty * day[keep].map(per_unit * weight)
+    weekly = units.groupby(gross_sales.loc[keep, id_col]).sum() * (7.0 / weight.sum())
+    return weekly, [d.date().isoformat() for d in days[spike.to_numpy()]]
+
+
 def _robust_runrate(gross_sales, snap: "pd.Timestamp", id_col: str = "product_sku_code"):
     """Return a clean weekly baseline per requested item identifier.
 
@@ -391,6 +580,8 @@ def _robust_runrate(gross_sales, snap: "pd.Timestamp", id_col: str = "product_sk
     """
     import pandas as pd
 
+    if RUNRATE_MODE == "smooth":
+        return _smooth_runrate(gross_sales, snap, id_col)
     lo = snap - pd.Timedelta(days=RUNRATE_DAYS - 1)
     recent = gross_sales[
         (gross_sales["order_date"] >= lo) & (gross_sales["order_date"] <= snap)
@@ -563,7 +754,7 @@ def _backtest_model_accuracy(
             sales[sales["order_date"] <= pd.Timestamp(snap_date)], pd.Timestamp(snap_date),
         )
 
-        mult = _week_festival(week1_start)[0]
+        mult = _forecast_mult(snap_date, week1_start)
         week_iso = week1_start.isoformat()
         used_weeks.add(week_iso)
 
@@ -655,7 +846,7 @@ def _backtest_model_accuracy(
                 & (sales["order_date"] <= pd.Timestamp(week_end))
             ]
             actual = wk_sales.groupby("product_sku_code")["qty"].sum()
-            mult = _week_festival(week_start)[0]
+            mult = _forecast_mult(snap_date, week_start)
             horizon_snaps.setdefault(w, set()).add(f"{snap_date.isoformat()}:{week_start.isoformat()}")
 
             for sku, fc in forecasts.items():
@@ -678,6 +869,11 @@ def _backtest_model_accuracy(
               f"(snapshot-weeks scored per offset: {_snap_counts})", file=sys.stderr)
 
     return model_pct, naive_pct, used, sku_accuracy, sku_week_pred, latest_week_pct, latest_week_iso
+
+
+# Signed accuracy, bias and units behind DESIGN_HORIZON_ACCURACY, whose values stop at 0
+# (2026-11-24: "0" hid how far off the first weeks were).
+DESIGN_HORIZON_DETAIL: dict[int, dict] = {}
 
 
 def _backtest_design_model_accuracy(
@@ -755,7 +951,7 @@ def _backtest_design_model_accuracy(
             sales[sales["order_date"] <= pd.Timestamp(snap_date)], pd.Timestamp(snap_date), "DESIGN_NO",
         )
 
-        mult = _week_festival(week1_start)[0]
+        mult = _forecast_mult(snap_date, week1_start)
         week_iso = week1_start.isoformat()
         used_weeks.add(week_iso)
 
@@ -787,6 +983,7 @@ def _backtest_design_model_accuracy(
     actual_by_week = by_week.groupby(["_forecast_week", "DESIGN_NO"])["qty"].sum()
     horizon_err: dict[int, float] = {}
     horizon_act: dict[int, float] = {}
+    horizon_pred: dict[int, float] = {}
     # A recursive cache cannot validate the new direct model.  Keep the
     # historical files for the long-run week-1 trend above, but publish
     # horizon accuracy only after the active direct-model version matures.
@@ -817,7 +1014,7 @@ def _backtest_design_model_accuracy(
                 actual = actual_by_week.xs(pd.Timestamp(week_start), level="_forecast_week")
             except KeyError:
                 actual = pd.Series(dtype="float64")
-            mult = _week_festival(week_start)[0]
+            mult = _forecast_mult(snap_date, week_start)
             for design_no, fc in forecasts.items():
                 weekly = fc.get("weekly") if fc else None
                 if not weekly or w >= len(weekly):
@@ -826,12 +1023,20 @@ def _backtest_design_model_accuracy(
                 pred = _blend(weekly[w], float(naive_week.get(design_no, 0.0)), mult)
                 horizon_err[w] = horizon_err.get(w, 0.0) + abs(act - pred)
                 horizon_act[w] = horizon_act.get(w, 0.0) + act
+                horizon_pred[w] = horizon_pred.get(w, 0.0) + pred
+    DESIGN_HORIZON_DETAIL.clear()
+    DESIGN_HORIZON_DETAIL.update({
+        w + 1: {"accuracy": round((1 - horizon_err[w] / horizon_act[w]) * 100, 1),   # can be negative
+                "bias": round((horizon_pred[w] / horizon_act[w] - 1) * 100, 1),
+                "actualUnits": round(horizon_act[w])}
+        for w in horizon_err if horizon_act.get(w, 0.0) > 0
+    })
     DESIGN_HORIZON_ACCURACY = {
         w + 1: max(0, min(100, round((1 - horizon_err[w] / horizon_act[w]) * 100)))
         for w in horizon_err if horizon_act.get(w, 0.0) > 0
     }
     if DESIGN_HORIZON_ACCURACY:
-        print(f"[data] design direct-horizon backtest accuracy: {DESIGN_HORIZON_ACCURACY}", file=sys.stderr)
+        print(f"[data] design direct-horizon backtest accuracy: {DESIGN_HORIZON_DETAIL}", file=sys.stderr)
     tier_accuracy = _tier_accuracy_breakdown(week_data)
     return design_pct, used, design_model_hist, tier_accuracy
 
@@ -965,7 +1170,7 @@ def _adjusted_weekly(snap_date: date, lgbm_weekly: list[float] | None,
     for w in range(_FC_WEEKS):
         ws = _forecast_week_start(snap_date, w)
         model = lgbm_weekly[w] if lgbm_weekly is not None and w < len(lgbm_weekly) else None
-        series.append(_blend(model, naive_week, _week_festival(ws)[0]))
+        series.append(_blend(model, naive_week, _forecast_mult(snap_date, ws)))
     return series
 
 
@@ -2165,7 +2370,9 @@ def rebuild() -> dict:
         _record_stock_snapshot()
         if forecasts is not None and (forecasts or STYLE_ONLY) and not needs_training:
             _record_weekly_production()
-        if needs_training and not (_LGBM_THREAD and _LGBM_THREAD.is_alive()):
+        if needs_training and _LOADED_FROM in ("csv-fallback", "last-good"):
+            print(f"[data] not training on {_LOADED_FROM} data", file=sys.stderr)
+        elif needs_training and not (_LGBM_THREAD and _LGBM_THREAD.is_alive()):
             _LGBM_THREAD = threading.Thread(target=_train_and_publish, args=(df, snap), daemon=True)
             _LGBM_THREAD.start()
         import cache_sync
@@ -2236,8 +2443,8 @@ def data_health() -> dict:
         issues.append({"level": level, "code": code, "title": title, "detail": detail})
 
     # 1. Was the source data loaded completely?
-    if _LOADED_FROM in ("csv-fallback", "mock"):
-        what = "the offline CSV" if _LOADED_FROM == "csv-fallback" else "sample data"
+    if _LOADED_FROM in ("csv-fallback", "last-good", "mock"):
+        what = {"csv-fallback": "the offline CSV", "last-good": "the last good load"}.get(_LOADED_FROM, "sample data")
         add("error", "source_fallback", "Live data could not be loaded",
             f"Serving {what} - every number may be out of date. Check the BigQuery / ERP "
             f"connection and refresh.")
@@ -2247,7 +2454,13 @@ def data_health() -> dict:
     except Exception:  # noqa: BLE001
         ll = {}
     if _LOADED_FROM == "live":
-        missing = [n for n, k in (("stock", "stock_ok"), ("WIP", "wip_ok")) if ll.get(k) is False]
+        stale = [n for n, k in (("Stock", "stock_stale"), ("WIP", "wip_stale")) if ll.get(k)]
+        if stale:
+            add("warning", "erp_stale", f"{' and '.join(stale)} not refreshed from the ERP",
+                "The ERP did not answer, so the last good copy is shown (at most "
+                f"{live_source.ERP_STALE_DAYS} days old). Refresh before releasing production.")
+        missing = [n for n, k in (("stock", "stock_ok"), ("WIP", "wip_ok"))
+                   if ll.get(k) is False and not ll.get(k.replace("_ok", "_stale"))]
         if missing:
             m = " and ".join(missing)
             add("error", "erp_stock_missing", f"ERP {m} not loaded - Suggested Production is overstated",
@@ -2263,6 +2476,14 @@ def data_health() -> dict:
             add("error", "sales_incomplete", "Sales download incomplete",
                 f"{got:,} of {exp:,} sales rows were downloaded ({(1 - got / exp) * 100:.1f}% "
                 f"missing): actual sales and the run-rate are too low. Refresh.")
+    if _INCOMPLETE_DAYS and _LOADED_FROM in ("live", "last-good"):
+        what = "; ".join(f"{s} on {d}: {u:,} units, normally about {n:,}" for d, s, u, n in _INCOMPLETE_DAYS)
+        add("warning" if _INCOMPLETE_TRIMMED else "error", "source_day_missing",
+            "A sales source has not delivered its latest day(s)",
+            what + (". Those days are left out of actual sales and the forecast until the orders arrive."
+                    if _INCOMPLETE_TRIMMED else
+                    f". The gap is longer than {INCOMPLETE_MAX_DAYS} days, so it is still counted: "
+                    "actual sales and the run-rate are too low. Do not update the Latest forecast."))
     # 2. Is the data fresh?
     lag = (today - SNAPSHOT_DATE).days
     if lag > HEALTH_STALE_DAYS:
@@ -2318,6 +2539,32 @@ def data_health() -> dict:
                         f"Review before trusting the next weeks' numbers.")
     except Exception as exc:  # noqa: BLE001
         print(f"[data] health: production log unavailable ({exc!r})", file=sys.stderr)
+    # 5b. Upcoming sales whose dates are still an estimate (the calendar's Status column).
+    soon = [(n, s, e) for n, s, e, st in festival_calendar.unconfirmed(today, today + timedelta(days=45))]
+    if soon:
+        add("warning", "calendar_unconfirmed", f"{len(soon)} upcoming sale date(s) not confirmed",
+            "; ".join(f"{n} {s:%d %b}-{e:%d %b}" for n, s, e in soon[:6])
+            + ". Check the marketplace's announcement and set Status to confirmed in "
+              "Indian_Festivals_Ecommerce_Sales_2025_2028.csv.")
+    # 5c. Days without a stock snapshot (they cannot be recreated later).
+    try:
+        import stock_log
+        have = set(stock_log.days())
+        gap = [d for d in (today - timedelta(days=i) for i in range(1, 15))
+               if have and d.isoformat() >= min(have) and d.isoformat() not in have]
+        if gap:
+            add("info", "stock_snapshot_missing", f"{len(gap)} of the last 14 days have no stock snapshot",
+                f"{', '.join(f'{d:%d %b}' for d in sorted(gap))}: the API was not running, or the ERP stock / WIP "
+                f"views failed. Stock-outs on those days cannot be told from low demand.")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[data] health: stock history unavailable ({exc!r})", file=sys.stderr)
+    # 5d. Problems in the SKU master sheet itself.
+    try:
+        import design_attributes
+        for level, title, detail in design_attributes.master_issues():
+            add(level, "master_sheet", title, detail)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[data] health: master sheet check failed ({exc!r})", file=sys.stderr)
     # 6. Selling styles with no master data.
     cutoff = (SNAPSHOT_DATE - timedelta(days=55)).isoformat()
     selling: dict[str, int] = {}
@@ -2492,7 +2739,8 @@ def _build_week_points(
             fc_by_week[_forecast_week_start(SNAPSHOT_DATE, i).isoformat()] = v
     forecast: list[ForecastPoint] = []
     for ws in forecast_mondays:
-        mult, event = _week_festival(ws)
+        _mult, event = _week_festival(ws)
+        mult = _forecast_mult(SNAPSHOT_DATE, ws)
         iso = ws.isoformat()
         qty = max(0, round(fc_by_week[iso])) if iso in fc_by_week else max(0, round(naive_week * mult))
         forecast.append(ForecastPoint(date=ws.isoformat(), qty=qty, event=event))
@@ -3699,6 +3947,9 @@ def _compute_weekly_grid(
         }
         for item in built
     }
+    # The model's own cells, before the running week is swapped for its pace
+    # below - the Frozen Suggested Production compares frozen weeks with these.
+    model_cells = {k: dict(v) for k, v in live_cells.items()}
 
     # Running week = actual so far + current pace for the days left (2026-10-19,
     # user-requested: the running week's model forecast was far above how it was
@@ -3709,12 +3960,16 @@ def _compute_weekly_grid(
     # user-requested: a week is locked at the value shown on its last day,
     # e.g. Oct W3 85,407, not the model's 119,254), so a completed week keeps
     # exactly what the dashboard showed while it ran.
+    # Pace (2026-11-23, user-reported: the week after Diwali was projected at
+    # Diwali's pace): the last RUNNING_WEEK_PACE_DAYS days that are not
+    # festival / sale days, times each remaining day's festival multiplier.
     if cur_chunk is not None and SNAPSHOT_DATE >= cur_chunk[0]:
         cur_iso = cur_chunk[0].isoformat()
         done_days = [(cur_chunk[0] + timedelta(days=i)).isoformat()
                      for i in range((min(SNAPSHOT_DATE, cur_chunk[1]) - cur_chunk[0]).days + 1)]
-        pace_days = [(SNAPSHOT_DATE - timedelta(days=i)).isoformat() for i in range(RUNNING_WEEK_PACE_DAYS)]
-        days_left = max(0, (cur_chunk[1] - SNAPSHOT_DATE).days)
+        pace_days = _running_pace_days(SNAPSHOT_DATE)
+        left_mult = sum(festival.festival_factor(SNAPSHOT_DATE + timedelta(days=i))[0]
+                        for i in range(1, max(0, (cur_chunk[1] - SNAPSHOT_DATE).days) + 1))
         for key, skus in groups.items():
             so_far = recent = 0
             for s in skus:
@@ -3722,7 +3977,7 @@ def _compute_weekly_grid(
                 if dm:
                     so_far += sum(dm.get(d, 0) for d in done_days)
                     recent += sum(dm.get(d, 0) for d in pace_days)
-            live_cells.setdefault(key, {})[cur_iso] = so_far + round(recent / RUNNING_WEEK_PACE_DAYS * days_left)
+            live_cells.setdefault(key, {})[cur_iso] = so_far + round(recent / len(pace_days) * left_mult)
 
     start_cells: dict[str, dict[str, float]] = {}
     snap_cells: dict[str, dict[str, float]] = {}
@@ -3792,6 +4047,38 @@ def _compute_weekly_grid(
                 elif iso in fc_cells.get(k, {}):
                     vals.append(fc_cells[k][iso])
         return (int(sum(round(v) for v in vals)) if vals else None), live
+
+    def _frozen_future_total(key: str, forecast_pts) -> int:
+        """The row's forward forecast total (as futureForecastTotal) with each
+        week's frozen value in place of the latest one (2026-11-26,
+        user-requested: Suggested Production follows the Latest / Frozen
+        switch). The forward window is the model's Mon-Sun weeks; the frozen
+        values are per report week, so each report week counts for the share
+        of its days inside the window. A week with no frozen value keeps the
+        latest forecast."""
+        latest = sum(p.qty for p in forecast_pts)
+        frozen = snap_cells.get(key)
+        if not snap_on or not frozen or not forecast_pts:
+            return int(round(latest))
+        mondays = [date.fromisoformat(p.date) for p in forecast_pts]
+        w_start, w_end = min(mondays), max(mondays) + timedelta(days=6)
+        model = model_cells.get(key, {})
+        delta = 0.0
+        for c_start, c_end in chunks:
+            iso = c_start.isoformat()
+            if iso not in frozen:
+                continue
+            overlap = (min(c_end, w_end) - max(c_start, w_start)).days + 1
+            if overlap <= 0:
+                continue
+            delta += (frozen[iso] - model.get(iso, 0)) * overlap / ((c_end - c_start).days + 1)
+        return int(round(max(0.0, latest + delta)))
+
+    frozen_future_by_key = {item[0]: _frozen_future_total(item[0], item[3]) for item in built}
+    total_frozen_forecast = sum(frozen_future_by_key.values())
+    total_frozen_suggested_production = sum(
+        max(0, frozen_future_by_key[item[0]] - group_available.get(item[0], 0)) for item in built
+    )
     # Headline totals across EVERY matching group (search-filtered, but not
     # paginated) - each SKU belongs to exactly one Sub Category and exactly
     # one Style, so these come out the same regardless of which grouping is
@@ -3957,6 +4244,8 @@ def _compute_weekly_grid(
                 # Forecast minus available (2026-10-31, user-requested; was the
                 # P80 demand bound minus available).
                 suggestedProduction=max(0, future_forecast_total - available),
+                frozenFutureForecastTotal=frozen_future_by_key[key],
+                frozenSuggestedProduction=max(0, frozen_future_by_key[key] - available),
                 festivalBoosted=festival_boosted,
             )
         )
@@ -3967,6 +4256,8 @@ def _compute_weekly_grid(
         currentWeekForecast=current_week_forecast, currentWeekActual=current_week_actual,
         currentWeekLabel=current_week_label,
         totalSuggestedProduction=total_suggested_production,
+        totalFrozenForecast=total_frozen_forecast,
+        totalFrozenSuggestedProduction=total_frozen_suggested_production,
         subCategoryOptions=subcategory_options,
         categoryOptions=category_options,
         categorySubCategoryMap=category_subcategory_map,

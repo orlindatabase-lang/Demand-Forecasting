@@ -29,6 +29,8 @@ _NAME_COL = "Festival_Name/Sale_Name(platform)"
 
 _LOCK = threading.RLock()
 _EVENTS: list[tuple[str, date, date, str]] = []  # (name, start, end, category), sorted by start
+# (name, start) -> Status column (2026-11-24): "confirmed" | "estimated" | ""
+_STATUS: dict[tuple[str, date], str] = {}
 _LOADED = False
 
 
@@ -52,6 +54,7 @@ def _load() -> None:
                 end = datetime.strptime(end_raw, "%d-%m-%Y").date()
                 category = "festival" if name.endswith("(Festival)") else "sale"
                 events.append((name, start, end, category))
+                _STATUS[(name, start)] = (row.get("Status") or "").strip().lower()
     except Exception as exc:  # noqa: BLE001
         print(f"[festival_calendar] failed to read {_CSV_PATH}: {exc!r}", file=sys.stderr)
         with _LOCK:
@@ -163,3 +166,12 @@ def all_events() -> list[tuple[str, date, date, str]]:
     _ensure_loaded()
     with _LOCK:
         return list(_EVENTS)
+
+
+def unconfirmed(start: date, end: date) -> list[tuple[str, date, date, str]]:
+    """Marketplace sales starting in [``start``, ``end``] whose dates are not
+    marked confirmed in the sheet's Status column."""
+    _ensure_loaded()
+    with _LOCK:
+        return [e for e in _EVENTS if e[3] == "sale" and start <= e[1] <= end
+                and _STATUS.get((e[0], e[1])) == "estimated"]

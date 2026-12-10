@@ -17,6 +17,7 @@ sys.path.insert(0, str(API))   # the api/ modules
 os.environ["DEFER_INITIAL_LOAD"] = "1"   # import data.py without loading live data
 os.environ.setdefault("DAILY_REFRESH", "off")
 
+import pandas as pd
 import pytest
 
 import data
@@ -87,11 +88,60 @@ def health(monkeypatch):
     monkeypatch.setattr(live_source, "LAST_LOAD", {"sales_rows": 100, "sales_rows_expected": 100,
                                                    "master_ok": True, "wip_ok": True, "stock_ok": True})
     monkeypatch.setattr(weekly_log, "read", lambda style="", status="": [])
+    import design_attributes
+    import stock_log
+    monkeypatch.setattr(design_attributes, "master_issues", lambda: [])
+    monkeypatch.setattr(data.festival_calendar, "unconfirmed", lambda a, b: [])
+    monkeypatch.setattr(stock_log, "days", lambda: [])
     return days, snap, live_source
 
 
 def _codes():
     return {i["code"] for i in data.data_health()["issues"]}
+
+
+def _two_sources(oms_last, today=date(2026, 11, 25)):
+    """60 days of OMS 4,000 + WEBSITE 400 to yesterday; OMS's last days replaced."""
+    rows = []
+    for i in range(60):
+        d = pd.Timestamp(today) - pd.Timedelta(days=60 - i)
+        rows += [("S", d, 4000, "OMS"), ("S", d, 400, "WEBSITE")]
+    df = pd.DataFrame(rows, columns=["product_sku_code", "order_date", "qty", "source"])
+    oms = df.index[df["source"] == "OMS"][-len(oms_last):]
+    df.loc[oms, "qty"] = oms_last
+    return df
+
+
+def test_day_with_no_orders_from_the_main_source_is_left_out(monkeypatch):
+    monkeypatch.setattr(data, "_INCOMPLETE_DAYS", [])
+    monkeypatch.setattr(data, "_INCOMPLETE_TRIMMED", False)
+    monkeypatch.setattr(data, "_find_incomplete_days",
+                        lambda df, f=data._find_incomplete_days: f(df, date(2026, 11, 25)))
+    out = data._drop_incomplete_days(_two_sources([0]))
+    assert out["order_date"].max() == pd.Timestamp("2026-11-23")
+    assert data._INCOMPLETE_TRIMMED and data._INCOMPLETE_DAYS[0][:2] == ("2026-11-24", "OMS")
+    # no rows at all for the source counts the same
+    gone = _two_sources([0])
+    gone = gone[~((gone["source"] == "OMS") & (gone["qty"] == 0))]
+    assert data._drop_incomplete_days(gone)["order_date"].max() == pd.Timestamp("2026-11-23")
+    # a longer gap is reported but not hidden
+    gap = _two_sources([0, 0, 0, 0])
+    assert len(data._drop_incomplete_days(gap)) == len(gap) and not data._INCOMPLETE_TRIMMED
+    assert len(data._INCOMPLETE_DAYS) == 4
+
+
+def test_quiet_days_and_small_sources_are_not_called_incomplete():
+    today = date(2026, 11, 25)
+    assert data._find_incomplete_days(_two_sources([1000]), today) == []   # post-festival low
+    small = _two_sources([4000])
+    small.loc[small.index[-1], "qty"] = 0                                    # WEBSITE, under 20%
+    assert data._find_incomplete_days(small, today) == []
+
+
+def test_missing_source_day_is_a_health_warning(health, monkeypatch):
+    monkeypatch.setattr(data, "_INCOMPLETE_DAYS", [("2026-11-24", "OMS", 0, 4500)])
+    monkeypatch.setattr(data, "_INCOMPLETE_TRIMMED", True)
+    assert "source_day_missing" in _codes()
 
 
 def test_clean_load_has_no_issues(health):
@@ -151,6 +201,106 @@ def test_robust_runrate_drops_an_unlisted_catalogue_spike(monkeypatch):
     assert days[-1].date().isoformat() in excluded
 
 
+# --- 2026-11-24 audit fixes --------------------------------------------------------
+def _daily_sales(days, units):
+    return pd.DataFrame({"order_date": days, "DESIGN_NO": "A", "qty": units})
+
+
+@pytest.fixture
+def no_events(monkeypatch):
+    monkeypatch.setattr(data.festival, "festival_factor", lambda d: (1.0, None))
+    monkeypatch.setattr(data, "RUNRATE_MODE", "smooth")
+
+
+def test_smooth_runrate_of_constant_sales_is_the_weekly_total(no_events):
+    days = pd.date_range("2026-01-01", periods=60)
+    weekly, _ = data._robust_runrate(_daily_sales(days, 10.0), days[-1], "DESIGN_NO")
+    assert weekly["A"] == pytest.approx(70.0)
+
+
+def test_smooth_runrate_follows_a_new_level_and_never_jumps(no_events):
+    days = pd.date_range("2026-01-01", periods=90)
+    sales = _daily_sales(days, [30.0] * 60 + [10.0] * 30)
+    rates = [data._robust_runrate(sales[sales["order_date"] <= d], d, "DESIGN_NO")[0]["A"] for d in days[59:]]
+    assert rates[-1] < 95   # 30 days at 10/day: close to 70, far below the old 210
+    assert max(abs(a - b) / a for a, b in zip(rates, rates[1:])) < 0.15
+
+
+def test_smooth_runrate_removes_the_festival_uplift(monkeypatch):
+    days = pd.date_range("2026-01-01", periods=60)
+    fest = {d.date() for d in days[-20:]}
+    monkeypatch.setattr(data, "RUNRATE_MODE", "smooth")
+    monkeypatch.setattr(data.festival, "festival_factor", lambda d: (3.0, "Sale") if d in fest else (1.0, None))
+    weekly, _ = data._robust_runrate(_daily_sales(days, [10.0] * 40 + [30.0] * 20), days[-1], "DESIGN_NO")
+    assert weekly["A"] == pytest.approx(70.0)
+
+
+def test_erp_failure_uses_the_last_good_copy_not_zero(monkeypatch, tmp_path):
+    import live_source
+    monkeypatch.setattr(live_source, "_erp_copy", lambda v: tmp_path / f"{v}.lastgood")
+    monkeypatch.setattr(live_source, "STALE_VIEWS", {})
+    good = pd.DataFrame({"X": [1, 2]})
+    monkeypatch.setattr(live_source, "_fetch_erp_view_now", lambda v, **k: good)
+    live_source.fetch_erp_view("V")
+    assert not live_source.STALE_VIEWS
+    monkeypatch.setattr(live_source, "_fetch_erp_view_now", lambda v, **k: pd.DataFrame())
+    assert live_source.fetch_erp_view("V")["X"].tolist() == [1, 2]
+    assert "V" in live_source.STALE_VIEWS
+
+
+def test_expired_erp_copy_is_not_used(monkeypatch, tmp_path):
+    import os
+    import live_source
+    path = tmp_path / "V.lastgood"
+    pd.DataFrame({"X": [1]}).to_pickle(path, compression=None)
+    os.utime(path, (1, 1))
+    monkeypatch.setattr(live_source, "_erp_copy", lambda v: path)
+    monkeypatch.setattr(live_source, "_fetch_erp_view_now", lambda v, **k: pd.DataFrame())
+    assert live_source.fetch_erp_view("V").empty
+
+
+def test_stale_erp_stock_is_a_warning_not_a_zero_stock_error(health):
+    _d, _s, live_source = health
+    live_source.LAST_LOAD.update(stock_ok=False, stock_stale=True)
+    assert _codes() == {"erp_stale"}
+
+
+def test_last_good_load_survives_mixed_types(monkeypatch, tmp_path):
+    monkeypatch.setattr(data, "_LAST_GOOD_FILE", tmp_path / "x.parquet")
+    data._save_last_good(pd.DataFrame({"qty": [1, "2"], "city": ["a", 5], "order_date": pd.to_datetime(["2026-01-01"] * 2)}))
+    back = pd.read_parquet(tmp_path / "x.parquet")
+    assert back["qty"].sum() == 3 and back["city"].tolist() == ["a", "5"]
+
+
+def test_master_check_reports_duplicates_and_removed_styles(monkeypatch, tmp_path):
+    import design_attributes as da
+    monkeypatch.setattr(da, "_ROWCOUNT_FILE", tmp_path / "rows.json")
+    da._check_master(pd.DataFrame({"STYLE NO": ["A", "B"]}), [])
+    titles = " ".join(t for _l, t, _d in da._check_master(pd.DataFrame({"STYLE NO": ["A", "A"]}), []))
+    assert "listed twice" in titles and "removed" in titles
+
+
+def test_dupatta_columns_reach_the_model_attributes():
+    import design_attributes as da
+    import lgbm_forecast as lf
+    assert set(lf._DUPATTA_ATTR_COLS.values()) <= set(da.FORECAST_ATTR_COLS)
+    assert set(lf._DUPATTA_ATTR_COLS.values()) <= set(da._ATTR_COLS)
+    header = (API.parent / "SKU_Master_Data_Final_Cleaned.csv").read_text(encoding="utf-8-sig").splitlines()[0]
+    assert set(lf._DUPATTA_ATTR_COLS.values()) <= set(header.split(","))
+
+
+def test_trailing_cap_cuts_a_spike_but_not_growth(monkeypatch):
+    import festival
+    import lgbm_forecast as lf
+    monkeypatch.setattr(festival, "week_signal", lambda d: (1.0, None, 99))
+    weeks = pd.date_range("2026-01-05", periods=20, freq="W-MON")
+    grow = pd.DataFrame({"i": "G", "w": weeks, "y": [50.0 * 1.3 ** k for k in range(20)]})
+    spike = pd.DataFrame({"i": "S", "w": weeks, "y": [50.0] * 19 + [1000.0]})
+    out = lf._cap_trailing(pd.concat([grow, spike]), "i", "w", "y")
+    assert out[out.i == "G"].y.tolist() == pytest.approx(grow.y.tolist())
+    assert out[out.i == "S"].y.iloc[-1] == pytest.approx(150.0)
+
+
 @pytest.mark.parametrize("today,snapshot,week,expected", [
     # 13 model weeks end Sun 14 Mar; Mar W2 is 8-15 Mar (2026-12-10, user-reported).
     (date(2026, 12, 10), date(2026, 12, 9), "2027-03-08", 80),
@@ -187,6 +337,7 @@ def test_week_is_complete_and_frozen_as_soon_as_it_is_forecast(monkeypatch, tmp_
     later = [c for w, c in grid.rows[0].cells.items() if w > week]
     assert all(c.liveForecast == 0 and c.frozenForecast is None for c in later)   # no placeholder frozen
     assert grid.rows[0].futureForecastTotal == 13 * 70   # Suggested Production still covers 13 weeks
+    assert grid.rows[0].frozenFutureForecastTotal == 13 * 70
 
     # The frozen value never changes after that; Latest does.
     monkeypatch.setattr(data, "_aggregate_group_series", lambda skus, gross=False: (70.0, {}, [140.0] * 40, {}))

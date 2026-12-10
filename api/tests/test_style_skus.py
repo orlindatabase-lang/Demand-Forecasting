@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 os.environ.setdefault("DEFER_INITIAL_LOAD", "1")
@@ -37,6 +37,15 @@ def test_held_series_records_nothing_for_a_run_rate_only_forecast(monkeypatch):
     monkeypatch.setattr(data, "_LATEST_HOLD", {})
     assert data._held_series("417-03", [10.0], False) == [10.0]
     assert data._LATEST_HOLD == {} and data._held_series("417-03", None, True) is None
+
+
+def test_running_pace_skips_festival_days(monkeypatch):
+    snap = date(2026, 11, 20)
+    festive = {snap - timedelta(days=i) for i in range(10, 16)}
+    monkeypatch.setattr(data.festival_calendar, "is_event_day", lambda d: d in festive)
+    monkeypatch.setattr(data, "RUNNING_WEEK_PACE_DAYS", 14)
+    days = data._running_pace_days(snap)
+    assert len(days) == 14 and not {d.isoformat() for d in festive} & set(days)
 
 
 def test_split_adds_back_up_to_the_style_forecast():

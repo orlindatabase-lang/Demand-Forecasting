@@ -42,6 +42,7 @@ import forecast_api  # noqa: E402
 from models import (
     CatalogStyleTiersResponse,
     ChannelSourceWeeklyResponse,
+    DesignCatalogResponse,
     ForecastTable,
     StyleSkusResponse,
     TierSkusResponse,
@@ -441,6 +442,15 @@ def get_style_skus(
     its Suggested Production (forecast - available). The drill-down behind a
     Style's "N SKUs" on the Weekly Sales Report."""
     return data.get_style_skus(style, weeks)
+
+
+@app.get("/api/designs", response_model=DesignCatalogResponse, tags=["design"])
+def get_designs() -> dict:
+    """Every design with its image, new-launch flag, launch date and garment
+    attributes (Sub Category, colour, fabric, neck, sleeve) - 2026-12-02,
+    user-requested. See design_suggest.get_design_catalog()."""
+    import design_suggest
+    return design_suggest.get_design_catalog()
 
 
 @app.get("/api/design-suggestions", tags=["design"])

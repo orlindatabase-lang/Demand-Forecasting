@@ -21,6 +21,33 @@ _DIRECT_N_ESTIMATORS_CAP = 700
 _USE_FESTIVAL_FEATURES = True
 MATURATION_DAYS = 7
 _LAUNCH_WINDOW_DAYS = 20
+# Feature groups from the 2026-11-23 model review (user-requested). Each is
+# off until the walk-forward backtest (tools/backtest_report.py --set ...)
+# shows it improves the published forecast.
+_SEASONAL_FEATURES = False   # last year's change from the last observed week to the target week
+_POST_EVENT_FEATURES = False  # days since the last sale / festival ended and its size, days to the next
+_DROP_YEAR = False            # no "year" feature: trees can't extrapolate to a year they haven't seen
+_TREND_FEATURES = False       # recent level (EWMA), 4- vs 12-week trend, recent share of zero weeks
+_CATEGORY_FEATURES = False    # the Sub Category's recent trend and the Style's share of it
+_CHANNEL_FEATURES = False     # each Style's marketplace mix x which marketplaces have a sale that week
+_COLD_START_BLEND = True      # blend young Styles with similar designs' sales curves
+# Last year's sales for the TARGET week (target - 52 weeks, and the 51-53 week
+# mean). lag_52 is read at the forecast origin, so in the direct model at
+# horizon h it is 51+h weeks before the target, not the same week last year.
+_LY_TARGET_FEATURES = False
+# 2026-11-24 audit switches (design model).
+_SERVE_ALIGNED = False      # weekly[0] = the first SERVED week (data._forecast_week_start), not 1-2 weeks earlier
+_CAP_MODE = "fixed"         # "fixed" = cap learned on the first 70% of weeks | "off" | "trailing"
+_PIT_FESTIVAL = False       # training rows' festival effects fitted on earlier sales only
+_DIRECT_CV = False          # choose the direct model's settings on its own multi-week error
+_DIRECT_BANDS = False       # one direct model per horizon band (1-4, 5-8, 9+)
+_DUPATTA_FEATURES = False   # the master sheet's dupatta columns
+_DROP_FEATURES: list = []   # feature names left out
+_DIRECT_EXTRA_WEEKS = 2     # most weeks between the model's first week and the first served week
+_EWM_ALPHA = 1 - 0.5 ** (1 / 4)   # 4-week half-life
+# Marketplace of a sales channel / of a sale in the festival calendar ("... (Amazon)").
+_PLATFORMS = ("AMAZON", "FLIPKART", "MYNTRA", "MEESHO", "NYKAA", "AJIO")
+_EVENT_CAP_DAYS = 120
 
 COL_QTY = "qty"
 COL_STATUS = "order_status"
@@ -38,10 +65,19 @@ _MASTER_ATTR_COLS = {
 }
 
 
+_DUPATTA_ATTR_COLS = {
+    "dupatta_type": "Dupatta Type",
+    "dupatta_color": "Dupatta_Color",
+    "dupatta_fabric": "Dupatta_Fabric",
+    "dupatta_embroidery": "Duptta Emboidery_Type",   # spelled as in the sheet
+}
+
+
 def _attach_master_attrs(static, design_col: str) -> None:
     import design_attributes
     lookup = {d: design_attributes.get_forecast_attrs(d) for d in static[design_col].unique()}
-    for feat_name, src_col in _MASTER_ATTR_COLS.items():
+    cols = {**_MASTER_ATTR_COLS, **(_DUPATTA_ATTR_COLS if _DUPATTA_FEATURES else {})}
+    for feat_name, src_col in cols.items():
         static[feat_name] = [lookup.get(d, {}).get(src_col, "UNKNOWN") for d in static[design_col]]
 
 
@@ -116,6 +152,206 @@ def _cap_non_festival_outliers(wk, id_col: str, week_col: str, target_col: str, 
         wk[target_col],
     )
     return wk
+
+
+def _cap_trailing(wk, id_col: str, week_col: str, target_col: str):
+    """Cap isolated spikes only: a non-festival week is limited to 3x the
+    Style's own best of its previous 8 weeks (at least 20 units). The limit
+    moves up with the Style, so steady growth is never cut."""
+    import numpy as np
+    import pandas as pd
+
+    import festival
+    wk = wk.sort_values([id_col, week_col])
+    best = wk.groupby(id_col)[target_col].transform(lambda s: s.shift(1).rolling(8, min_periods=3).max())
+    fest = wk[week_col].map({w: festival.week_signal(pd.Timestamp(w).date())[1] is not None
+                             for w in wk[week_col].dropna().unique()})
+    cap = np.maximum(3.0 * best, 20.0)
+    wk[target_col] = np.where(~fest & best.notna() & (wk[target_col] > cap), cap, wk[target_col])
+    return wk
+
+
+def _pit_signals(weeks, daily_units) -> dict:
+    """{week: (festival_mult, event)} with the event effects fitted only on
+    sales before that week's month (none until there is enough history)."""
+    import pandas as pd
+
+    import festival
+    eff_of: dict = {}
+    out = {}
+    for w in weeks:
+        w = pd.Timestamp(w)
+        month = w.replace(day=1)
+        if month not in eff_of:
+            hist = daily_units[daily_units.index < month]
+            eff_of[month] = (festival.fit_effects(hist) if len(hist) > 60 else None) or {}
+        facs = [festival.factor_with(eff_of[month], (w + pd.Timedelta(days=i)).date()) for i in range(7)]
+        names = [e for _m, e in facs if e]
+        out[w] = (sum(m for m, _e in facs) / 7, max(set(names), key=names.count) if names else None)
+    return out
+
+
+def _season_context(wk, category_of: dict, id_col: str) -> dict:
+    """Weekly unit totals, company-wide and per category, for the seasonal
+    features (from the uncapped weekly sales)."""
+    w = wk[[id_col, "_week", TARGET]].copy()
+    w["_cat"] = w[id_col].map(category_of).fillna("UNKNOWN").astype(str)
+    total = w.groupby("_week")[TARGET].sum()
+    by_cat = w.groupby(["_cat", "_week"])[TARGET].sum()
+    return {"all": {_ts(k): float(v) for k, v in total.items()},
+            "cat": {(c, _ts(k)): float(v) for (c, k), v in by_cat.items()}}
+
+
+def _ts(x):
+    import pandas as pd
+    return pd.Timestamp(x)
+
+
+def _season_ratio(lookup, target, last_obs) -> float:
+    """Last year's sales in the target week over last year's average of the
+    4 weeks up to the last observed week: how much the season moved from
+    "now" to the target week a year ago. Uses history only (target - 52
+    weeks is before the last observed week for any horizon up to 13 weeks)."""
+    import pandas as pd
+    year, week = pd.Timedelta(weeks=52), pd.Timedelta(weeks=1)
+    ly = lookup(target - year)
+    base = [v for k in range(4) if (v := lookup(last_obs - year - k * week)) is not None]
+    if ly is None or not base:
+        return float("nan")
+    mean = sum(base) / len(base)
+    return ly / mean if mean > 0 else float("nan")
+
+
+def _event_timing(week_start) -> tuple[int, float, int]:
+    """(days since the last uplift event ended, that event's multiplier, days
+    to the next one's start; 0 inside one) for the week starting ``week_start``."""
+    import festival
+    d = week_start.date() if hasattr(week_start, "date") else week_start
+    since, mult, to_next = _EVENT_CAP_DAYS, 1.0, _EVENT_CAP_DAYS
+    for _n, start, end, m in festival._uplift_windows():
+        if end < d and (d - end).days < since:
+            since, mult = (d - end).days, m
+        if start <= d <= end:
+            to_next = 0
+        elif start > d:
+            to_next = min(to_next, (start - d).days)
+    return since, mult, to_next
+
+
+def _add_target_features(frame, offset: int, ctx: dict | None) -> None:
+    """Seasonal and post-event features of each row's TARGET week
+    (``frame["_week"]``), whose last observed week is ``offset + 1`` weeks
+    before it: 0 for the one-step model, the horizon minus 1 for the direct
+    model. Known in advance - calendar and last year's sales only."""
+    import numpy as np
+    import pandas as pd
+    tgt = pd.to_datetime(frame["_week"])
+    if _SEASONAL_FEATURES and ctx is not None:
+        last = tgt - pd.Timedelta(weeks=offset + 1)
+        cats = frame["category_name"].astype(str) if "category_name" in frame else pd.Series("UNKNOWN", index=frame.index)
+        pairs = {(t, l): _season_ratio(ctx["all"].get, t, l) for t, l in set(zip(tgt, last))}
+        triples = {(c, t, l): _season_ratio(lambda w, c=c: ctx["cat"].get((c, w)), t, l)
+                   for c, t, l in set(zip(cats, tgt, last))}
+        frame["season_ratio_all"] = np.array([pairs[(t, l)] for t, l in zip(tgt, last)], dtype="float64")
+        frame["season_ratio_cat"] = np.array([triples[(c, t, l)] for c, t, l in zip(cats, tgt, last)], dtype="float64")
+        ratio = frame["season_ratio_cat"].fillna(frame["season_ratio_all"]).fillna(1.0)
+        frame["season_expected"] = frame["rolling_mean_4"] * ratio
+    if _POST_EVENT_FEATURES:
+        timing = {t: _event_timing(t) for t in set(tgt)}
+        frame["days_since_event"] = np.array([timing[t][0] for t in tgt], dtype="int32")
+        frame["last_event_mult"] = np.array([timing[t][1] for t in tgt], dtype="float64")
+        frame["days_to_next_event"] = np.array([timing[t][2] for t in tgt], dtype="int32")
+
+
+def _platform_of(channel: str) -> str:
+    c = str(channel).upper()
+    if "WISHLINK" in c:
+        return "AMAZON"
+    return next((p for p in _PLATFORMS if p in c), "OTHER")
+
+
+def _platform_event_mult(week_start) -> dict[str, float]:
+    """{marketplace: the biggest uplift of its own sales overlapping the week}
+    plus "ALL" for festivals / sales not tied to one marketplace."""
+    from datetime import timedelta
+    import festival
+    d = week_start.date() if hasattr(week_start, "date") else week_start
+    end = d + timedelta(days=6)
+    out: dict[str, float] = {}
+    for name, start, stop, m in festival._uplift_windows():
+        if start > end or stop < d:
+            continue
+        tag = name.rsplit("(", 1)[-1].rstrip(")").strip().upper() if "(" in name else ""
+        key = tag if tag in _PLATFORMS else "ALL"
+        out[key] = max(out.get(key, 1.0), m)
+    return out
+
+
+def _add_channel_features(frame, shares: dict) -> None:
+    """``channel_event_mult``: the uplift a Style can expect from the
+    marketplace sales running in the target week, weighted by its own
+    marketplace mix (``shares`` {Style: {marketplace: share}}); a festival not
+    tied to one marketplace counts for every Style in full."""
+    import numpy as np
+    import pandas as pd
+    tgt = pd.to_datetime(frame["_week"])
+    ev = {t: _platform_event_mult(t) for t in set(tgt)}
+    ids = frame[COL_DESIGN].astype(str) if COL_DESIGN in frame else frame["_id"].astype(str)
+    vals = []
+    for d, t in zip(ids, tgt):
+        e = ev[t]
+        mix = shares.get(d, {})
+        vals.append(sum(sh * (e.get(p, 1.0) - 1.0) for p, sh in mix.items()) + (e.get("ALL", 1.0) - 1.0) + 1.0)
+    frame["channel_event_mult"] = np.array(vals, dtype="float64")
+
+
+def _extra_feature_cols() -> list[str]:
+    cols = []
+    if _CATEGORY_FEATURES:
+        cols += ["subcat_trend", "subcat_share"]
+    if _CHANNEL_FEATURES:
+        cols += ["channel_event_mult"]
+    if _SEASONAL_FEATURES:
+        cols += ["season_ratio_all", "season_ratio_cat", "season_expected"]
+    if _POST_EVENT_FEATURES:
+        cols += ["days_since_event", "last_event_mult", "days_to_next_event"]
+    if _TREND_FEATURES:
+        cols += ["ewm_level", "trend_4_12", "zero_ratio_8"]
+    if _LY_TARGET_FEATURES:
+        cols += ["ly_target", "ly_target_3wk"]
+    return cols
+
+
+def _ly_from_shifts(frame, offset: int) -> None:
+    """ly_target / ly_target_3wk for rows whose target week is ``offset``
+    weeks after the row's own week, from the panel's _ly_s<k> columns
+    (sales k weeks before the row's week)."""
+    import pandas as pd
+    s = lambda k: frame[f"_ly_s{k - offset}"]  # noqa: E731
+    frame["ly_target"] = s(52)
+    frame["ly_target_3wk"] = pd.concat([s(51), s(52), s(53)], axis=1).mean(axis=1)
+
+
+def _ly_from_history(Hm, step_back: int):
+    """(ly_target, ly_target_3wk) from history matrix ``Hm`` (newest last),
+    where the target week minus 52 weeks is column ``-step_back``."""
+    import numpy as np
+    cols = [Hm[:, -(step_back + d)] if step_back + d >= 1 else np.full(Hm.shape[0], np.nan) for d in (-1, 0, 1)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        return cols[1], np.nanmean(np.vstack(cols), axis=0)
+
+
+def _trend_from_history(H, ewm_state, rolling_mean_4, rolling_mean_12) -> dict:
+    """The trend features for forecast rows, from the weekly history matrix
+    ``H`` (ids x weeks, newest last) and each id's EWMA level."""
+    import numpy as np
+    sl = H[:, -8:]
+    cnt = np.sum(~np.isnan(sl), axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        zero = np.where(cnt > 0, np.sum(sl == 0, axis=1) / np.where(cnt > 0, cnt, 1), np.nan)
+        trend = np.where(np.nan_to_num(rolling_mean_12) > 0, rolling_mean_4 / rolling_mean_12, np.nan)
+    return {"ewm_level": ewm_state, "trend_4_12": trend, "zero_ratio_8": zero}
 
 
 _LGBM_PARAMS = {
@@ -390,7 +626,51 @@ def _train_select_and_refit(panel, feature_cols, target_col, weeks_sorted, test_
     return final_lgbm.predict, final_lgbm
 
 
-def _fit_direct_horizon_model(panel, id_col: str, target_col: str, feature_cols, cat_cols, final_lgbm):
+def _direct_steps() -> int:
+    """How many weeks past the last observed one the direct model covers."""
+    return _DIRECT_HORIZON_WEEKS + (_DIRECT_EXTRA_WEEKS if _SERVE_ALIGNED else 0)
+
+
+class _BandedModel:
+    """One direct model per horizon band behind a single predict()."""
+
+    def __init__(self, models):
+        self.models = models   # [(first step, last step, model)]
+
+    def predict(self, X):
+        import numpy as np
+        out = np.zeros(len(X))
+        steps = X["horizon_step"].to_numpy()
+        for lo, hi, m in self.models:
+            mask = (steps >= lo) & (steps <= hi)
+            if mask.any():
+                out[mask] = m.predict(X[mask])
+        return out
+
+
+def _best_direct_params(train, features, params: dict) -> dict:
+    """The _LGBM_GRID entry and tree count with the lowest error on the
+    newest 8 target weeks, trained only on rows with an earlier target."""
+    import lightgbm as lgb
+    import pandas as pd
+
+    cut = train["_week"].max() - pd.Timedelta(weeks=8)
+    tr, va = train[train["_week"] <= cut], train[train["_week"] > cut]
+    if tr.empty or va.empty:
+        return params
+    best, best_err = params, float("inf")
+    for g in _LGBM_GRID:
+        m = lgb.LGBMRegressor(**{**params, **g, "n_estimators": 600})
+        m.fit(tr[features], tr["_direct_target"], sample_weight=_recency_weights(tr["_week"]))
+        for n in (150, 300, 600):
+            err = _wape(va["_direct_target"], m.predict(va[features], num_iteration=n))
+            if err < best_err:
+                best, best_err = {**params, **g, "n_estimators": n}, err
+    return best
+
+
+def _fit_direct_horizon_model(panel, id_col: str, target_col: str, feature_cols, cat_cols, final_lgbm,
+                              season_ctx: dict | None = None, channel_shares: dict | None = None):
     """Fit one pooled *direct* multi-horizon model for weeks 1..13.
 
     The older recursive loop feeds a prediction back as the next week's lag.
@@ -415,7 +695,7 @@ def _fit_direct_horizon_model(panel, id_col: str, target_col: str, feature_cols,
     import festival
     samples = []
     grouped_target = base_panel.groupby(id_col)[target_col]
-    for step in range(1, _DIRECT_HORIZON_WEEKS + 1):
+    for step in range(1, _direct_steps() + 1):
         offset = step - 1
         frame = base_panel.copy()
         frame["_direct_target"] = grouped_target.shift(-offset)
@@ -436,6 +716,12 @@ def _fit_direct_horizon_model(panel, id_col: str, target_col: str, feature_cols,
         frame["is_quarter_end"] = target_week.dt.is_quarter_end.astype("int8")
         if _USE_FESTIVAL_FEATURES:
             sig = {w: festival.week_signal(pd.Timestamp(w).date()) for w in target_week.drop_duplicates()}
+            if _PIT_FESTIVAL:
+                # Every training target is an observed week: reuse the panel's point-in-time signal.
+                obs = panel.drop_duplicates("_week").set_index("_week")
+                sig = {w: ((obs.at[w, "festival_mult"],
+                            None if obs.at[w, "festival_event"] == "None" else obs.at[w, "festival_event"], s[2])
+                           if w in obs.index else s) for w, s in sig.items()}
             # These may have category dtype in the source panel; turn them
             # into objects before assigning previously unseen future events.
             for c in ("festival_event", "category_festival"):
@@ -451,6 +737,11 @@ def _fit_direct_horizon_model(panel, id_col: str, target_col: str, feature_cols,
         # value is at the one-week-ahead feature row, hence the extra offset.
         if "product_age_weeks" in frame:
             frame["product_age_weeks"] = (frame["product_age_weeks"] + offset).astype("int32")
+        _add_target_features(frame, offset, season_ctx)
+        if _LY_TARGET_FEATURES:
+            _ly_from_shifts(frame, offset)
+        if channel_shares is not None:
+            _add_channel_features(frame, channel_shares)
         frame["horizon_step"] = np.int16(step)
         samples.append(frame[feature_cols + ["horizon_step", "_week", "_direct_target"]])
 
@@ -467,11 +758,19 @@ def _fit_direct_horizon_model(panel, id_col: str, target_col: str, feature_cols,
     params["n_estimators"] = max(50, min(_DIRECT_N_ESTIMATORS_CAP, int(params.get("n_estimators", 300))))
     params["verbose"] = -1
     params["n_jobs"] = -1
-    direct = lgb.LGBMRegressor(**params)
-    direct.fit(
-        train[direct_features], train["_direct_target"],
-        sample_weight=_recency_weights(train["_week"]),
-    )
+    if _DIRECT_CV:
+        params = _best_direct_params(train, direct_features, params)
+
+    def _fit(rows):
+        m = lgb.LGBMRegressor(**params)
+        m.fit(rows[direct_features], rows["_direct_target"], sample_weight=_recency_weights(rows["_week"]))
+        return m
+
+    if _DIRECT_BANDS:
+        direct = _BandedModel([(lo, hi, _fit(train[train["horizon_step"].between(lo, hi)]))
+                               for lo, hi in ((1, 4), (5, 8), (9, _direct_steps()))])
+    else:
+        direct = _fit(train)
     print(f"[lgbm_forecast][direct] fitted {len(train):,} origin-horizon rows "
           f"for weeks 1-{_DIRECT_HORIZON_WEEKS}", file=sys.stderr)
     return direct, direct_features, direct_cat_dtypes
@@ -904,10 +1203,14 @@ def compute_design(df_full) -> dict:
         wk = wk[wk["_week"] + pd.Timedelta(days=6) <= _maturity_cutoff]
         if wk.empty:
             return {}
+    wk_raw = wk.copy()   # uncapped, for the seasonal totals
     _cap_all_weeks = pd.date_range(wk["_week"].min(), wk["_week"].max(), freq="W-MON")
     _cap_train_end = max(1, int(len(_cap_all_weeks) * (1 - _VAL_FRAC - _TEST_FRAC)))
     _cap_fit_cutoff = _cap_all_weeks[_cap_train_end - 1]
-    wk = _cap_non_festival_outliers(wk, id_col, "_week", TARGET, fit_cutoff=_cap_fit_cutoff)
+    if _CAP_MODE == "trailing":
+        wk = _cap_trailing(wk, id_col, "_week", TARGET)
+    elif _CAP_MODE == "fixed":
+        wk = _cap_non_festival_outliers(wk, id_col, "_week", TARGET, fit_cutoff=_cap_fit_cutoff)
 
     def _mode(s):
         m = s.dropna()
@@ -950,6 +1253,10 @@ def compute_design(df_full) -> dict:
     g = panel.groupby(id_col)[TARGET]
     for L in _WEEK_LAGS:
         panel[f"lag_{L}"] = g.shift(L)
+    if _LY_TARGET_FEATURES:
+        for k in range(52 - _direct_steps(), 54):   # target - 52 weeks for every direct offset, +/- 1 week
+            panel[f"_ly_s{k}"] = g.shift(k)
+        _ly_from_shifts(panel, 0)
     sh = panel.groupby(id_col)[TARGET].shift(1)
     gg = sh.groupby(panel[id_col])
     for w in _WEEK_ROLL:
@@ -975,6 +1282,12 @@ def compute_design(df_full) -> dict:
         _is_zero.groupby(panel[id_col]).transform(lambda s: s.shift(1).expanding().mean())
     )
     panel["promotion_flag"] = (panel["promo_discount"] < 0).astype("int8")
+    if _TREND_FEATURES:
+        panel["ewm_level"] = gg.transform(lambda s: s.ewm(alpha=_EWM_ALPHA, adjust=False).mean())
+        panel["trend_4_12"] = np.where(panel["rolling_mean_12"].fillna(0) > 0,
+                                       panel["rolling_mean_4"] / panel["rolling_mean_12"], np.nan)
+        _z = (sh == 0).astype("float64").where(sh.notna())
+        panel["zero_ratio_8"] = _z.groupby(panel[id_col]).transform(lambda s: s.rolling(8, min_periods=1).mean())
 
     panel["weekofyear"] = panel["_week"].dt.isocalendar().week.fillna(0).astype("int16")
     panel["month"] = panel["_week"].dt.month.astype("int16")
@@ -989,9 +1302,12 @@ def compute_design(df_full) -> dict:
     if _USE_FESTIVAL_FEATURES:
         import festival
         uniq_weeks = panel["_week"].dropna().unique()
-        wk_sig = {w: festival.week_signal(pd.Timestamp(w).date()) for w in uniq_weeks}
-        panel["festival_mult"] = panel["_week"].map(lambda w: wk_sig[w][0]).astype("float64")
-        panel["festival_event"] = panel["_week"].map(lambda w: wk_sig[w][1] or "None")
+        wk_sig = {pd.Timestamp(w): festival.week_signal(pd.Timestamp(w).date()) for w in uniq_weeks}
+        _fsig = wk_sig
+        if _PIT_FESTIVAL:
+            _fsig = _pit_signals(uniq_weeks, clean.groupby(clean[COL_ORDER_DATE].dt.normalize())[TARGET].sum())
+        panel["festival_mult"] = panel["_week"].map(lambda w: _fsig[pd.Timestamp(w)][0]).astype("float64")
+        panel["festival_event"] = panel["_week"].map(lambda w: _fsig[pd.Timestamp(w)][1] or "None")
         panel["days_to_festival_peak"] = panel["_week"].map(lambda w: wk_sig[w][2]).astype("int32")
         panel["is_festival"] = (panel["festival_mult"] > 1.0).astype("int8")
 
@@ -1005,21 +1321,52 @@ def compute_design(df_full) -> dict:
     if _USE_FESTIVAL_FEATURES:
         _cat_for_x = panel["category_name"].astype(str) if "category_name" in panel.columns else "UNKNOWN"
         panel["category_festival"] = _cat_for_x + "_" + panel["festival_event"].astype(str)
+    season_ctx = None
+    if _SEASONAL_FEATURES:
+        cat_of = dict(zip(static[id_col], static["category_name"].astype(str))) if "category_name" in static else {}
+        season_ctx = _season_context(wk_raw, cat_of, id_col)
+    _add_target_features(panel, 0, season_ctx)
+    channel_shares = None
+    if _CHANNEL_FEATURES and "channel_name" in clean.columns:
+        recent = clean[clean[COL_ORDER_DATE] >= clean[COL_ORDER_DATE].max() - pd.Timedelta(weeks=26)]
+        mix = recent.assign(_p=recent["channel_name"].map(_platform_of)).groupby([id_col, "_p"])[TARGET].sum()
+        tot = mix.groupby(level=0).sum()
+        channel_shares = {}
+        for (d, p), q in mix.items():
+            if tot[d] > 0 and p in _PLATFORMS:
+                channel_shares.setdefault(d, {})[p] = float(q / tot[d])
+        _add_channel_features(panel, channel_shares)
+    sub_of = None
+    if _CATEGORY_FEATURES and "sub_category" in panel.columns:
+        sc = panel.pivot_table(index="_week", columns="sub_category", values=TARGET, aggfunc="sum", observed=True).fillna(0.0)
+        sc_prev = sc.shift(1)
+        rm4, rm12 = sc_prev.rolling(4, min_periods=1).mean(), sc_prev.rolling(12, min_periods=1).mean()
+        trend = (rm4 / rm12.where(rm12 > 0)).stack()
+        level = rm4.stack()
+        keys = list(zip(panel["_week"], panel["sub_category"].astype(str)))
+        trend_d = {(w, str(c)): v for (w, c), v in trend.items()}
+        level_d = {(w, str(c)): v for (w, c), v in level.items()}
+        panel["subcat_trend"] = np.array([trend_d.get(k, np.nan) for k in keys], dtype="float64")
+        lv = np.array([level_d.get(k, np.nan) for k in keys], dtype="float64")
+        panel["subcat_share"] = np.where(lv > 0, panel["rolling_mean_4"] / lv, np.nan)
+        sub_of = static.set_index(id_col)["sub_category"].astype(str)
 
     lag_cols = [f"lag_{L}" for L in _WEEK_LAGS]
     roll_cols = [f"rolling_mean_{w}" for w in _WEEK_ROLL] + [f"rolling_std_{w}" for w in _WEEK_STD] \
         + ["rolling_max_4", "rolling_min_4"]
     trend_cols = ["sales_diff_1", "sales_growth_pct", "rolling_mean_ratio", "trend_vs_avg",
                   "coefficient_variation", "avg_weekly_sales", "zero_sales_ratio"]
-    calendar_cols = ["year", "month", "quarter", "weekofyear", "day_of_year",
+    calendar_cols = ([] if _DROP_YEAR else ["year"]) + ["month", "quarter", "weekofyear", "day_of_year",
                      "is_month_start", "is_month_end", "is_quarter_start", "is_quarter_end"]
     prod_cat = [c for c in _ATTR_COLS if c in panel.columns] \
-        + [c for c in _MASTER_ATTR_COLS if c in panel.columns] + [_TIER_FEATURE]
+        + [c for c in (*_MASTER_ATTR_COLS, *_DUPATTA_ATTR_COLS) if c in panel.columns] + [_TIER_FEATURE]
     festival_cols = ["festival_mult", "is_festival", "festival_event", "days_to_festival_peak",
                       "category_festival"] if _USE_FESTIVAL_FEATURES else []
     feature_cols = (lag_cols + roll_cols + trend_cols + calendar_cols
                     + prod_cat + ["product_age_weeks", "launch_drr"]
                     + festival_cols)
+    feature_cols += _extra_feature_cols()
+    feature_cols = [c for c in feature_cols if c not in _DROP_FEATURES]
     cat_cols = prod_cat + (["festival_event", "category_festival"] if _USE_FESTIVAL_FEATURES else [])
     for c in cat_cols:
         panel[c] = panel[c].astype("category")
@@ -1033,15 +1380,20 @@ def compute_design(df_full) -> dict:
     )
     try:
         direct_lgbm, direct_feature_cols, direct_cat_dtypes = _fit_direct_horizon_model(
-            panel, id_col, TARGET, feature_cols, cat_cols, final_lgbm,
+            panel, id_col, TARGET, feature_cols, cat_cols, final_lgbm, season_ctx, channel_shares,
         )
     except Exception as exc:  # noqa: BLE001 - recursive remains a safe fallback
         print(f"[lgbm_forecast][design] direct-horizon fit failed ({exc!r}); using recursive forecast", file=sys.stderr)
         direct_lgbm, direct_feature_cols, direct_cat_dtypes = None, [], {}
 
     ids = np.sort(panel[id_col].unique())
-    W = max(_WEEK_LAGS)
+    W = max(max(_WEEK_LAGS), 54 if _LY_TARGET_FEATURES else 0)
     last_week = panel["_week"].max()
+    gap = 0
+    if _SERVE_ALIGNED:
+        _served0 = _true_last_date.normalize() - pd.Timedelta(days=_true_last_date.weekday()) + pd.Timedelta(days=7)
+        gap = int((_served0 - last_week).days // 7) - 1
+    n_steps = HORIZON_WEEKS + gap
     weeks_idx = pd.date_range(last_week - pd.Timedelta(weeks=W - 1), last_week, freq="W-MON")
     H = (panel[panel["_week"] >= weeks_idx[0]]
          .pivot_table(index=id_col, columns="_week", values=TARGET, aggfunc="sum")
@@ -1063,8 +1415,26 @@ def compute_design(df_full) -> dict:
     observed_run_sum = run_sum.copy()
     observed_run_count = run_count.copy()
     observed_run_zeros = run_zeros.copy()
+    # EWMA level through the last observed week (the trend features' state).
+    ewm_state = (panel.groupby(id_col)[TARGET]
+                 .agg(lambda s: s.ewm(alpha=_EWM_ALPHA, adjust=False).mean().iloc[-1])
+                 .reindex(ids).to_numpy(dtype="float64"))
+    ewm_observed = ewm_state.copy()
+    if sub_of is not None:
+        _groups = sub_of.reindex(ids).fillna("UNKNOWN").to_numpy()
+        _gcodes, _ginv = np.unique(_groups, return_inverse=True)
 
-    for step in range(1, HORIZON_WEEKS + 1):
+    def _subcat(Hm, rm4_style):
+        """subcat_trend / subcat_share for every id from history matrix Hm."""
+        G = np.zeros((len(_gcodes), Hm.shape[1]))
+        np.add.at(G, _ginv, np.nan_to_num(Hm))
+        g4, g12 = G[:, -4:].mean(axis=1), G[:, -12:].mean(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            tr = np.where(g12 > 0, g4 / g12, np.nan)[_ginv]
+            sh = np.where(g4[_ginv] > 0, rm4_style / g4[_ginv], np.nan)
+        return tr, sh
+
+    for step in range(1, n_steps + 1):
         wkdate = last_week + pd.Timedelta(weeks=step)
         data: dict = {}
         for L in _WEEK_LAGS:
@@ -1129,12 +1499,26 @@ def compute_design(df_full) -> dict:
         data["product_age_weeks"] = (age.clip(lower=0) / 7).fillna(-1).astype("int32").to_numpy()
         data["launch_drr"] = stat["launch_drr"].to_numpy()
         X = pd.DataFrame(data)
+        if _SEASONAL_FEATURES or _POST_EVENT_FEATURES:
+            X["_week"] = wkdate
+            _add_target_features(X, 0, season_ctx)
+        if _LY_TARGET_FEATURES:
+            X["ly_target"], X["ly_target_3wk"] = _ly_from_history(H, 52)
+        if _TREND_FEATURES:
+            for k, v in _trend_from_history(H, ewm_state, X["rolling_mean_4"].to_numpy(),
+                                            X["rolling_mean_12"].to_numpy()).items():
+                X[k] = v
+        if sub_of is not None:
+            X["subcat_trend"], X["subcat_share"] = _subcat(H, X["rolling_mean_4"].to_numpy())
+        if channel_shares is not None:
+            X["_week"], X[COL_DESIGN] = wkdate, ids
+            _add_channel_features(X, channel_shares)
         for c, dt in cat_dtypes.items():
             if c in X.columns:
                 X[c] = X[c].astype(dt)
         recursive_preds = np.clip(_predict(X[feature_cols]), 0, None)
         preds = recursive_preds
-        if direct_lgbm is not None and step <= _DIRECT_HORIZON_WEEKS:
+        if direct_lgbm is not None and step <= _direct_steps():
             # `data` already carries the target week's known calendar/event
             # features.  Replace only stateful lag/trend features with their
             # values at the last observed week before asking the direct model.
@@ -1180,6 +1564,21 @@ def compute_design(df_full) -> dict:
             direct_data["trend_vs_avg"] = direct_data["lag_1"] - direct_data["rolling_mean_4"]
             direct_data["horizon_step"] = np.full(n, step, dtype="int16")
             XD = pd.DataFrame(direct_data)
+            if _SEASONAL_FEATURES or _POST_EVENT_FEATURES:
+                XD["_week"] = wkdate
+                _add_target_features(XD, step - 1, season_ctx)
+            if _LY_TARGET_FEATURES:
+                # H_observed ends at the origin: target - 52 is column -(53 - step)
+                XD["ly_target"], XD["ly_target_3wk"] = _ly_from_history(H_observed, 53 - step)
+            if _TREND_FEATURES:
+                for k, v in _trend_from_history(H_observed, ewm_observed, XD["rolling_mean_4"].to_numpy(),
+                                                XD["rolling_mean_12"].to_numpy()).items():
+                    XD[k] = v
+            if sub_of is not None:
+                XD["subcat_trend"], XD["subcat_share"] = _subcat(H_observed, XD["rolling_mean_4"].to_numpy())
+            if channel_shares is not None:
+                XD["_week"], XD[COL_DESIGN] = wkdate, ids
+                _add_channel_features(XD, channel_shares)
             for c, dt in direct_cat_dtypes.items():
                 if c in XD.columns:
                     XD[c] = XD[c].astype(dt)
@@ -1188,10 +1587,13 @@ def compute_design(df_full) -> dict:
         run_sum = run_sum + preds
         run_count = run_count + 1
         run_zeros = run_zeros + (preds == 0).astype("float64")
+        ewm_state = _EWM_ALPHA * preds + (1 - _EWM_ALPHA) * ewm_state
         for i, s in enumerate(ids):
             out[str(s)].append(round(float(preds[i]), 3))
 
     try:
+        if not _COLD_START_BLEND:
+            raise RuntimeError("cold-start blend switched off")
         import similar_design as _simdes
         _design_launch_map: dict = dict(zip(static[id_col], static["_launch"]))
 
@@ -1241,13 +1643,13 @@ def compute_design(df_full) -> dict:
             own_early_level = sum(own_early_vals) / len(own_early_vals) if own_early_vals else 0.0
             curve = _simdes.similar_design_curve(
                 design, _weekly_by_design_offset, start_offset, own_early_level,
-                horizon_weeks=HORIZON_WEEKS)
+                horizon_weeks=n_steps)
             if curve is None:
                 continue
             design_key = str(design)
             raw_sum = sum(out[design_key])
             changed = False
-            for step in range(HORIZON_WEEKS):
+            for step in range(n_steps):
                 if curve[step] is None:
                     continue
                 blended = confidence * out[design_key][step] + (1 - confidence) * curve[step]
@@ -1272,4 +1674,7 @@ def compute_design(df_full) -> dict:
         print(f"[lgbm_forecast][design] cold-start blend failed: {exc!r}", file=sys.stderr)
 
     print(f"[lgbm_forecast][design] forecast built for {len(out)} designs", file=sys.stderr)
-    return {s: {"weekly": v} for s, v in out.items()}
+    # Drop the weeks before the first served one, so weekly[0] is the value
+    # predicted FOR the week it is shown in (2026-11-24: it used to be shown
+    # 1 week late with data to a Sunday, 2 weeks late otherwise).
+    return {s: {"weekly": v[gap:]} for s, v in out.items()}

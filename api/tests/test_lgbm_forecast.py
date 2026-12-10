@@ -262,3 +262,34 @@ def test_direct_horizon_model_fits_origin_to_future_pairs():
     assert direct is not None
     assert cols == ["lag_1", "weekofyear", "horizon_step"]
     assert cat_dtypes == {}
+
+
+# --- target-aligned last-year features (_LY_TARGET_FEATURES) -------------------
+# Weekly sales = the week number, so "sales 52 weeks before week t" is t - 52.
+
+def _ly_panel(n_weeks=80):
+    import pandas as pd
+    p = pd.DataFrame({"_id": "A", "_week": range(n_weeks), "sales_qty": [float(w) for w in range(n_weeks)]})
+    g = p.groupby("_id")["sales_qty"]
+    for k in range(39, 54):
+        p[f"_ly_s{k}"] = g.shift(k)
+    return p
+
+
+def test_ly_from_shifts_points_at_target_week_minus_52_for_every_offset():
+    for offset in range(0, 13):
+        p = _ly_panel()
+        lf._ly_from_shifts(p, offset)
+        row = p.iloc[70]                       # row week 70, target week 70 + offset
+        assert row["ly_target"] == 70 + offset - 52
+        assert row["ly_target_3wk"] == 70 + offset - 52   # mean of t-51, t-52, t-53
+
+
+def test_ly_from_history_matches_direct_and_recursive_indexing():
+    import numpy as np
+    H = np.arange(10, 70, dtype="float64")[None, :]     # weeks 10..69, origin (last) = 69
+    for step in range(1, 14):                           # direct: target = 69 + step
+        ly, ly3 = lf._ly_from_history(H, 53 - step)
+        assert ly[0] == 69 + step - 52 and ly3[0] == 69 + step - 52
+    ly, _ = lf._ly_from_history(H, 52)       # recursive: target = last + 1
+    assert ly[0] == 70 - 52

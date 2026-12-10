@@ -1197,6 +1197,102 @@ def _style_launch_dates(data) -> dict[str, str]:
     return out
 
 
+# --------------------------------------------------------------------------- #
+# Design catalogue: every design with its image, launch and garment attributes
+# (2026-12-02, user-requested GET /api/designs)
+# --------------------------------------------------------------------------- #
+_CATALOG_CACHE: tuple[object, dict] | None = None
+CATALOG_FIELDS = ("subCategory", "colour", "fabric", "neck", "sleeve", "embroidery")
+# Dupatta columns of the sheet (2026-12-02, user-requested) - served by
+# /api/designs only, NOT added to ATTRIBUTES, so the suggestions and their
+# CatBoost model are unchanged. "Not Applied" (no dupatta) cleans to "".
+DUPATTA_ATTRIBUTES = {
+    "dupattaType": "Dupatta Type",
+    "dupattaColour": "Dupatta_Color",
+    "dupattaFabric": "Dupatta_Fabric",
+    "dupattaEmbroidery": "Duptta Emboidery_Type",
+}
+
+
+def _load_dupatta():
+    """{style: {dupatta field: cleaned value}} from the SKU master sheet."""
+    import pandas as pd
+    if not _CSV_PATH.exists():
+        return {}
+    raw = pd.read_csv(_CSV_PATH, encoding="utf-8-sig").drop_duplicates(subset=["STYLE NO"], keep="first")
+    styles = raw["STYLE NO"].astype(str).str.strip().str.upper()
+    cols = {key: (raw[col].map(_clean) if col in raw.columns else pd.Series("", index=raw.index))
+            for key, col in DUPATTA_ATTRIBUTES.items()}
+    return {st: {key: cols[key].iat[i] for key in DUPATTA_ATTRIBUTES}
+            for i, st in enumerate(styles) if st}
+
+
+def get_design_catalog() -> dict:
+    """Every design known to the SKU master sheet, the catalog (Cloud SQL) or
+    the sales, one row each:
+      image       catalog approvedImage, else launchImage ("" if none)
+      newLaunch   first sold within NEW_LAUNCH_DAYS of the snapshot (the
+                  "Trending now" rule); never sold -> its launch date is
+      launchDate  earliest ERP launch date of its SKUs (ISO, "" if unknown)
+      subCategory / colour / fabric / neck / sleeve / embroidery (top)  the SKU master sheet,
+                  cleaned as everywhere in design suggestions ("" if blank)
+      hasDupatta + dupattaType / dupattaColour / dupattaFabric /
+                  dupattaEmbroidery  the sheet's dupatta columns ("" = none)
+    Cached per data refresh."""
+    global _CATALOG_CACHE
+    import data
+    import pandas as pd
+
+    key = (data._DATA_VERSION, data.SNAPSHOT_DATE)
+    if _CATALOG_CACHE is not None and _CATALOG_CACHE[0] == key:
+        return _CATALOG_CACHE[1]
+
+    snap: date = data.SNAPSHOT_DATE
+    cut = snap - timedelta(days=NEW_LAUNCH_DAYS)
+    attrs = _load_attributes().set_index("style")
+    dupatta = _load_dupatta()
+    no_dupatta = {key: "" for key in DUPATTA_ATTRIBUTES}
+    try:
+        import catalog_style
+        images = catalog_style.get_image_map()
+    except Exception as exc:  # noqa: BLE001 - the attributes are still worth serving
+        print(f"[design_suggest] catalog images unavailable ({exc!r})", file=sys.stderr)
+        images = {}
+    launch = _style_launch_dates(data)
+    first_sale: dict[str, date] = {}
+    base = data._channel_source_base_df()
+    if base is not None and not base.empty:
+        style = base["DESIGN_NO"].astype(str).str.strip().str.upper()
+        fs = base["order_date"].groupby(style).min()
+        first_sale = {st: d.date() for st, d in fs.items() if st and st != "NAN" and pd.notna(d)}
+
+    def _new(st: str) -> bool:
+        if st in first_sale:
+            return first_sale[st] >= cut
+        ld = launch.get(st, "")
+        return bool(ld) and date.fromisoformat(ld) >= cut
+
+    rows = []
+    for st in sorted(set(attrs.index) | set(images) | set(first_sale) | set(launch)):
+        if not st:
+            continue
+        a = attrs.loc[st] if st in attrs.index else None
+        dp = dupatta.get(st, no_dupatta)
+        rows.append({
+            "image": images.get(st, ""),
+            "style": st,
+            "newLaunch": _new(st),
+            "launchDate": launch.get(st, ""),
+            **{k: (str(a[k]) if a is not None and a[k] else "") for k in CATALOG_FIELDS},
+            "hasDupatta": any(dp.values()),
+            **dp,
+        })
+    result = {"snapshot": snap.isoformat(), "newLaunchDays": NEW_LAUNCH_DAYS,
+              "count": len(rows), "designs": rows}
+    _CATALOG_CACHE = (key, result)
+    return result
+
+
 def _trending_now(sales, styles, snap: date, trend, mom=None, launch: dict[str, str] | None = None) -> dict:
     """Trending designs: the styles gaining the most in the last TREND_CHUNKS
     report weeks vs the TREND_CHUNKS before (new launches included) - same

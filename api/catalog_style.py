@@ -88,7 +88,8 @@ def _fetch_from_cloudsql() -> tuple[list[dict], list[dict]]:
                 continue
             # /api/style-tiers shows the LAUNCH image (2026-12-04, user-requested:
             # "use launchImage instead of approvedImage"), the approved one only
-            # when a style has no launch image.
+            # when a style has no launch image. /api/designs keeps approved-first
+            # (get_image_map).
             launch_url, approved_url = (launch_image or "").strip(), (approved_image or "").strip()
             styles.append({"name": str(name).strip(), "tier": (tier or "").strip(),
                            "imageUrl": launch_url or approved_url,
@@ -107,8 +108,15 @@ def _fetch_from_cloudsql() -> tuple[list[dict], list[dict]]:
     except Exception as exc:  # noqa: BLE001
         print(f"[catalog_style] query failed: {exc!r}", file=sys.stderr)
     finally:
-        conn.close()
-        connector.close()
+        # A dropped connection (WinError 10054) makes close() itself raise
+        # pg8000 InterfaceError; that used to escape and 500 /api/style-tiers
+        # even though the rows were already read (or the failure was already
+        # logged above). Closing is best-effort.
+        for closer in (conn.close, connector.close):
+            try:
+                closer()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[catalog_style] close failed (ignored): {exc!r}", file=sys.stderr)
 
     print(
         f"[catalog_style] fetched {len(styles)} active styles and "
@@ -151,6 +159,19 @@ def get_current_tier_map() -> dict[str, str]:
     _ensure_fresh()
     with _LOCK:
         return {s["name"]: s["tier"] for s in _STYLES}
+
+
+def get_image_map() -> dict[str, str]:
+    """{STYLE (upper case): image URL} for every active catalog style with an
+    image (approvedImage, else launchImage) - used by GET /api/designs."""
+    _ensure_fresh()
+    with _LOCK:
+        out = {}
+        for s in _STYLES:
+            url = s.get("approvedImage") or s.get("launchImage") or s["imageUrl"]
+            if url:
+                out[s["name"].strip().upper()] = url
+        return out
 
 
 def _tier_sort_key(tier: str) -> tuple[int, int, str]:

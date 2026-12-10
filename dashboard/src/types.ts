@@ -48,6 +48,8 @@ export interface WeeklyGridRow {
   futureForecastTotal: number; // forward-only forecast (excludes historical backtested figures)
   availableQty: number; // inventory + WIP summed across this row's SKUs
   suggestedProduction: number; // max(0, futureForecastTotal - availableQty)
+  frozenFutureForecastTotal?: number; // Frozen view: forward forecast with each week's frozen value
+  frozenSuggestedProduction?: number; // Frozen view: max(0, frozenFutureForecastTotal - availableQty)
   festivalBoosted: boolean; // true if the upcoming festival's weeks were raised above the base forecast
 }
 
@@ -98,6 +100,8 @@ export interface WeeklyGridResponse {
   currentWeekActual: number;   // current week's actual-so-far, ALL groups
   currentWeekLabel: string;    // ISO week number of the current week, e.g. "W37"
   totalSuggestedProduction: number; // sum of suggestedProduction across EVERY matching group, not just this page
+  totalFrozenForecast?: number; // Frozen view: sum of frozenFutureForecastTotal, every matching group
+  totalFrozenSuggestedProduction?: number; // Frozen view: sum of frozenSuggestedProduction, every matching group
   subCategoryOptions: string[]; // every distinct Sub Category in the current plan, for the filter dropdown
   categoryOptions: string[]; // every distinct top-level Category in the current plan, for the filter dropdown
   categorySubCategoryMap: Record<string, string[]>; // category -> its own Sub Categories, for the cascading filter

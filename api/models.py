@@ -127,6 +127,10 @@ class WeeklyGridRow(BaseModel):
     futureForecastTotal: int   # sum of the forward-only forecast weeks (excludes historical backtested figures)
     availableQty: int          # summed inventory + WIP across this row's SKUs
     suggestedProduction: int   # max(0, futureForecastTotal - availableQty)
+    # Frozen view (2026-11-26): the same, with each week's frozen forecast in
+    # place of the latest one (weeks not frozen yet keep the latest).
+    frozenFutureForecastTotal: int = 0
+    frozenSuggestedProduction: int = 0  # max(0, frozenFutureForecastTotal - availableQty)
     festivalBoosted: bool = False  # true if the upcoming festival's weeks were raised above the base forecast
 
 
@@ -197,6 +201,8 @@ class WeeklyGridResponse(BaseModel):
     currentWeekActual: int    # sum of the current week's actual-so-far, ALL groups
     currentWeekLabel: str     # ISO week number of the current week, e.g. "W37"
     totalSuggestedProduction: int  # sum of suggestedProduction across EVERY matching group, not just this page
+    totalFrozenForecast: int = 0             # Frozen view: sum of frozenFutureForecastTotal, every matching group
+    totalFrozenSuggestedProduction: int = 0  # Frozen view: sum of frozenSuggestedProduction, every matching group
     subCategoryOptions: list[str]  # every distinct Sub Category in the current plan, for the filter dropdown
     categoryOptions: list[str] = []  # every distinct top-level Category in the current plan, for the filter dropdown
     categorySubCategoryMap: dict[str, list[str]] = {}  # category -> its own Sub Categories, for the cascading filter
@@ -355,3 +361,28 @@ class ForecastTable(BaseModel):
     total: ForecastTableTotal = Field(description="Totals over every row.")
     rowCount: int = Field(description="Number of rows.")
     rows: list[ForecastTableRow] = Field(description="One row per Style or Sub Category, largest total first.")
+
+
+class DesignInfo(BaseModel):
+    image: str = Field(description="Catalog image URL (approved image, else launch image); '' if none.")
+    style: str = Field(description="Style (design number), e.g. '084-01'.")
+    newLaunch: bool = Field(description="First sold within the last newLaunchDays days (never sold: launched within them).")
+    launchDate: str = Field(description="Earliest ERP launch date of the style's SKUs (YYYY-MM-DD); '' if unknown.")
+    subCategory: str = Field(description="Sub Category from the SKU master; '' if blank.")
+    colour: str = Field(description="Top colour from the SKU master; '' if blank.")
+    fabric: str = Field(description="Top fabric from the SKU master; '' if blank.")
+    neck: str = Field(description="Neck style from the SKU master; '' if blank.")
+    sleeve: str = Field(description="Sleeve type from the SKU master; '' if blank.")
+    embroidery: str = Field(description="Top embroidery type from the SKU master; '' if none.")
+    hasDupatta: bool = Field(description="The SKU master gives the style a dupatta (any dupatta field filled).")
+    dupattaType: str = Field(description="Dupatta type, e.g. Dyed / Print; '' if no dupatta.")
+    dupattaColour: str = Field(description="Dupatta colour; '' if no dupatta.")
+    dupattaFabric: str = Field(description="Dupatta fabric; '' if no dupatta.")
+    dupattaEmbroidery: str = Field(description="Dupatta embroidery type; '' if none.")
+
+
+class DesignCatalogResponse(BaseModel):
+    snapshot: str = Field(description="Last day of sales data (YYYY-MM-DD).")
+    newLaunchDays: int = Field(description="Days that count as a new launch.")
+    count: int = Field(description="Number of designs.")
+    designs: list[DesignInfo] = Field(description="Every design in the SKU master, the catalog or the sales, by style.")
