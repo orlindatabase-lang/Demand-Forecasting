@@ -30,7 +30,8 @@ BUCKET = os.getenv("CACHE_BUCKET", "").strip()
 CACHE_DIR = Path(__file__).resolve().parent / ".cache"
 DOWNLOAD_DAYS = 35
 # File types kept in the bucket; .pkl = the serving snapshot written by job.py.
-_SYNCED = (".json", ".sqlite", ".pkl")
+# .lastgood = the last good copy of an ERP view (live_source.fetch_erp_view()).
+_SYNCED = (".json", ".sqlite", ".pkl", ".lastgood")
 
 _LOCK = threading.Lock()
 _UPLOADED: dict[str, float] = {}  # file name -> mtime at its last upload/download
@@ -64,6 +65,9 @@ def download_recent() -> None:
                     continue
                 target = CACHE_DIR / blob.name
                 blob.download_to_filename(str(target))
+                if target.suffix == ".lastgood" and blob.updated:
+                    # Its age decides how long it may be served (ERP_STALE_DAYS).
+                    os.utime(target, (blob.updated.timestamp(),) * 2)
                 _UPLOADED[blob.name] = target.stat().st_mtime
                 count += 1
             print(f"[cache_sync] downloaded {count} files from gs://{BUCKET}", file=sys.stderr)
@@ -72,7 +76,7 @@ def download_recent() -> None:
 
 
 def upload_changed() -> None:
-    """Upload every api/.cache .json/.sqlite/.pkl file changed since its last upload."""
+    """Upload every api/.cache file of a _SYNCED type changed since its last upload."""
     if not BUCKET:
         return
     with _LOCK:

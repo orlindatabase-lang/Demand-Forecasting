@@ -549,9 +549,9 @@ def assemble() -> pd.DataFrame:
     else:
         print("[live_source] planning view unavailable; WIP defaults to 0")
         LAST_LOAD["wip_ok"] = False
+        wip = pd.DataFrame(columns=["_design", "_size", "TOTAL_WIP_QTY"])
     if VIEW_PLANNING in STALE_VIEWS:   # real but old: never logged as today's stock
         LAST_LOAD["wip_ok"], LAST_LOAD["wip_stale"] = False, True
-        wip = pd.DataFrame(columns=["_design", "_size", "TOTAL_WIP_QTY"])
 
     # 4) Pending pieces (inventory view), aggregated by design+size ----------- #
     # fetch_inventory() returns INV_-prefixed columns (e.g. INV_DESIGN_NO).
@@ -573,9 +573,9 @@ def assemble() -> pd.DataFrame:
     else:
         print("[live_source] inventory view unavailable; PENDING defaults to 0")
         LAST_LOAD["stock_ok"] = False
+        pend = pd.DataFrame(columns=["_design", "_size", "PENDING_QTY_PIECES"])
     if VIEW_INVENTORY in STALE_VIEWS:
         LAST_LOAD["stock_ok"], LAST_LOAD["stock_stale"] = False, True
-        pend = pd.DataFrame(columns=["_design", "_size", "PENDING_QTY_PIECES"])
 
     # 5) Join WIP + pending onto the sales panel ------------------------------ #
     final = merged.merge(wip, on=["_design", "_size"], how="left").merge(

@@ -343,3 +343,51 @@ def test_week_is_complete_and_frozen_as_soon_as_it_is_forecast(monkeypatch, tmp_
     monkeypatch.setattr(data, "_aggregate_group_series", lambda skus, gross=False: (70.0, {}, [140.0] * 40, {}))
     cell = data._compute_weekly_grid("style", 13, 50).rows[0].cells[week]
     assert (cell.liveForecast, cell.frozenForecast) == (2 * expected, expected)
+
+
+def _assemble_with(monkeypatch, plan, inv, stale):
+    import live_source as ls
+    sales = pd.DataFrame({"order_date": ["2026-12-01"], "product_sku_code": ["417-03-M"], "listing_sku_code": ["x"],
+                          "channel_name": ["Myntra"], "order_status": ["delivered"], "qty": [1]})
+    monkeypatch.setattr(ls, "fetch_sales_bigquery", lambda *a, **k: sales.reindex(
+        columns=list(dict.fromkeys([*sales.columns, *ls._FINAL_COLS]))
+    ).drop(columns=["TOTAL_WIP_QTY", "PENDING_QTY_PIECES", "DESIGN_NO", "DESIGN_GROUP", "CATALOG_NAME", "COLOR",
+                    "LAUNCH_DATE", "SECTION"], errors="ignore"))
+    monkeypatch.setattr(ls, "fetch_master", lambda: pd.DataFrame())
+    monkeypatch.setattr(ls, "fetch_planning", lambda: plan)
+    monkeypatch.setattr(ls, "fetch_inventory", lambda: inv)
+    monkeypatch.setattr(ls, "STALE_VIEWS", stale)
+    monkeypatch.setattr(ls, "LAST_LOAD", {})
+    row = ls.assemble().iloc[0]
+    return int(row["PENDING_QTY_PIECES"]), int(row["TOTAL_WIP_QTY"]), dict(ls.LAST_LOAD)
+
+
+def test_stale_erp_copy_still_counts_as_stock(monkeypatch):
+    """2026-12-10: the last good copy was loaded, then emptied - stock became 0
+    and Suggested Production the whole forecast."""
+    import live_source as ls
+    plan = pd.DataFrame({"PLAN_DESIGN_NAME": ["417-03"], "PLAN_SIZE": ["M"], "PLAN_IN_HOUSE_QTY_WIP": [7]})
+    inv = pd.DataFrame({"INV_DESIGN_NO": ["417-03"], "INV_SIZE": ["M"], "INV_PENDING_QTY_PIECES": [40]})
+    stock, wip, load = _assemble_with(monkeypatch, plan.copy(), inv.copy(), {})
+    assert (stock, wip, load["stock_ok"], load["wip_ok"]) == (40, 7, True, True)
+    stock, wip, load = _assemble_with(monkeypatch, plan, inv, {ls.VIEW_PLANNING: 1.0, ls.VIEW_INVENTORY: 1.0})
+    assert (stock, wip) == (40, 7)
+    assert load["stock_stale"] and load["wip_stale"] and not load["stock_ok"]
+
+
+def test_missing_erp_views_load_as_zero_and_are_flagged(monkeypatch):
+    stock, wip, load = _assemble_with(monkeypatch, pd.DataFrame(), pd.DataFrame(), {})
+    assert (stock, wip, load["stock_ok"], load["wip_ok"]) == (0, 0, False, False)
+
+
+def test_cloud_copy_of_an_erp_view_keeps_its_age(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace as NS
+    import cache_sync
+    old = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    blob = NS(name="erp_V.lastgood", updated=old, download_to_filename=lambda p: Path(p).write_bytes(b"x"))
+    monkeypatch.setattr(cache_sync, "BUCKET", "b")
+    monkeypatch.setattr(cache_sync, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(cache_sync, "_bucket", lambda: NS(list_blobs=lambda: [blob]))
+    cache_sync.download_recent()
+    assert (tmp_path / blob.name).stat().st_mtime == old.timestamp()
