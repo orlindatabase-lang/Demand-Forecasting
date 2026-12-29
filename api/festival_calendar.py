@@ -209,19 +209,24 @@ def _myntra_calendar() -> list[tuple[str, date, date, str]]:
 
 
 def wedding_days(as_of: date, days_ahead: int = 365) -> list[dict]:
-    """[{"month": "2027-01", "days": 9}] - wedding days per month (Wedding_Days_2027.csv)
-    for the months from ``as_of``'s month to ``days_ahead`` days ahead."""
+    """[{"month": "2027-01", "days": 9, "festivals": 2, "festivalNames": ["Sankranti 14 Jan", ...]}]
+    - wedding days, festival dates and the festivals per month
+    (Wedding_Days_2027.csv, from the stock-planning sheet) for the months from
+    ``as_of``'s month to ``days_ahead`` days ahead."""
     from datetime import timedelta
     if not _WEDDING_PATH.exists():
         return []
     first, last = as_of.strftime("%Y-%m"), (as_of + timedelta(days=days_ahead)).strftime("%Y-%m")
     try:
         with _WEDDING_PATH.open(encoding="utf-8-sig", newline="") as f:
-            rows = [(r["Month"].strip(), int(float(r["Wedding_days"]))) for r in csv.DictReader(f) if r.get("Month")]
+            rows = [(r["Month"].strip(), int(float(r["Wedding_days"] or 0)), int(float(r.get("Festival_dates") or 0)),
+                     [n.strip() for n in (r.get("Festivals") or "").split(";") if n.strip()])
+                    for r in csv.DictReader(f) if r.get("Month")]
     except Exception as exc:  # noqa: BLE001
         print(f"[festival_calendar] failed to read {_WEDDING_PATH.name}: {exc!r}", file=sys.stderr)
         return []
-    return [{"month": m, "days": n} for m, n in sorted(rows) if first <= m <= last]
+    return [{"month": m, "days": n, "festivals": fz, "festivalNames": names}
+            for m, n, fz, names in sorted(rows) if first <= m <= last]
 
 
 def split_name(name: str) -> tuple[str, str]:

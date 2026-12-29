@@ -1,13 +1,13 @@
-Month,Wedding_days
-2027-01,9
-2027-02,13
-2027-03,7
-2027-04,9
-2027-05,18
-2027-06,16
-2027-07,6
-2027-08,0
-2027-09,0
-2027-10,0
-2027-11,11
-2027-12,7
+Month,Wedding_days,Festival_dates,Festivals
+2027-01,9,2,Sankranti 14 Jan; Pongal 15 Jan
+2027-02,13,1,Basant Panchami 11 Feb
+2027-03,7,2,Eid al-Fitr 10 Mar (approx.); Holi 22 Mar
+2027-04,9,3,Ugadi / Gudi Padwa 7 Apr; Vaisakhi / Vishu 14 Apr; Ram Navami 15 Apr
+2027-05,18,1,Bakrid 17 May (approx.)
+2027-06,16,0,
+2027-07,6,1,Rath Yatra 5 Jul
+2027-08,0,2,Rakhi 17 Aug; Janmashtami 25 Aug
+2027-09,0,3,Ganesh Chaturthi 4 Sep; Onam 12 Sep; Navratri starts 30 Sep
+2027-10,0,4,Dussehra 9 Oct; Karwa Chauth 18 Oct; Diwali 29 Oct; Bhai Dooj 31 Oct
+2027-11,11,2,Chhath 4 Nov; Guru Nanak Jayanti 14 Nov
+2027-12,7,1,Christmas 25 Dec

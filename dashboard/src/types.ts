@@ -82,7 +82,7 @@ export interface FestivalOutlook {
   upcomingSale: UpcomingEventOutlook | null;
   upcomingSales?: UpcomingSaleItem[]; // every platform sale in the next 12 months
   upcomingFestivals?: UpcomingSaleItem[]; // every festival in the next 12 months (platform "")
-  weddingDays?: { month: string; days: number }[]; // wedding days per month, next 12 months
+  weddingDays?: { month: string; days: number; festivals?: number; festivalNames?: string[] }[]; // wedding days + festival dates per month, next 12 months
 }
 
 /** One platform sale in the next 12 months (festival / sale calendar). */

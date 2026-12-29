@@ -691,7 +691,7 @@ function FestivalCard({ outlook }: { outlook: FestivalOutlook | null }) {
       </Stack>
       {sale && <EventDetailsDialog open={saleOpen} onClose={() => setSaleOpen(false)} sales={outlook.upcomingSales ?? []} weddingDays={outlook.weddingDays ?? []} />}
       {festival && (
-        <EventDetailsDialog kind="festival" open={festivalOpen} onClose={() => setFestivalOpen(false)} sales={outlook.upcomingFestivals ?? []} />
+        <EventDetailsDialog kind="festival" open={festivalOpen} onClose={() => setFestivalOpen(false)} sales={outlook.upcomingFestivals ?? []} weddingDays={outlook.weddingDays ?? []} />
       )}
     </>
   );

@@ -44,10 +44,11 @@ def test_myntra_2027_comes_from_myntras_own_calendar():
 
 def test_wedding_days_per_month():
     w = fc.wedding_days(date(2026, 12, 29))
-    assert w[0] == {"month": "2027-01", "days": 9}
+    assert w[0] == {"month": "2027-01", "days": 9, "festivals": 2, "festivalNames": ["Sankranti 14 Jan", "Pongal 15 Jan"]}
+    assert all(len(x["festivalNames"]) == x["festivals"] for x in w)
     assert sum(x["days"] for x in w) == 96 and len(w) == 12
-    assert fc.wedding_days(date(2026, 12, 29), days_ahead=40) == [{"month": "2027-01", "days": 9},
-                                                                  {"month": "2027-02", "days": 13}]
+    assert sum(x["festivals"] for x in w) == 22
+    assert [x["month"] for x in fc.wedding_days(date(2026, 12, 29), days_ahead=40)] == ["2027-01", "2027-02"]
 
 
 def test_upcoming_festivals_next_12_months():

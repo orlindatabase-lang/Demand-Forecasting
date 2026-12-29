@@ -199,7 +199,7 @@ class FestivalOutlook(BaseModel):
     upcomingSales: list[UpcomingSaleItem] = []
     # Every festival in the next 12 months (festival_calendar.upcoming_festivals); platform is ""
     upcomingFestivals: list[UpcomingSaleItem] = []
-    # Wedding days per month in the next 12 months (Wedding_Days_2027.csv): [{"month": "2027-01", "days": 9}]
+    # Wedding days + festival dates per month, next 12 months (Wedding_Days_2027.csv): [{"month": "2027-01", "days": 9, "festivals": 2}]
     weddingDays: list[dict] = []
 
 

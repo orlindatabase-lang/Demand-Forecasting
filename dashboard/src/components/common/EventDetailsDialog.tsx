@@ -10,7 +10,7 @@ export default function EventDetailsDialog({
   open, onClose, sales, weddingDays = [], kind = "sale",
 }: {
   open: boolean; onClose: () => void; sales: UpcomingSaleItem[];
-  weddingDays?: { month: string; days: number }[]; kind?: "sale" | "festival";
+  weddingDays?: { month: string; days: number; festivals?: number; festivalNames?: string[] }[]; kind?: "sale" | "festival";
 }) {
   return (
     <Dialog open={open} onClose={onClose} maxWidth="md" fullWidth>
