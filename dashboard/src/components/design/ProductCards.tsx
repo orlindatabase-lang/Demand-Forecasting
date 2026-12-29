@@ -45,10 +45,12 @@ const STAGE_MARK: Record<DesignStage, { mark: string; color: string; word: strin
   out: { mark: "⊘", color: DOWN, word: "Out of trend" },
 };
 
-function ValueChip({ value, stage, more }: { value: string; stage?: DesignStage | "none" | null; more?: boolean }) {
+const FEEL_WORD: Record<string, string> = { light: "light, breathable fabric", medium: "medium-weight fabric", heavy: "heavy / warm fabric" };
+
+function ValueChip({ value, stage, more, feel }: { value: string; stage?: DesignStage | "none" | null; more?: boolean; feel?: string }) {
   const s = stage && stage !== "none" ? STAGE_MARK[stage] : null;
   return (
-    <Tooltip title={[s?.word, more ? "Make more: sells well, few designs" : ""].filter(Boolean).join(" · ")}>
+    <Tooltip title={[s?.word, more ? "Make more: sells well, few designs" : "", feel ? FEEL_WORD[feel] : ""].filter(Boolean).join(" · ")}>
       <Box
         component="span"
         sx={{
@@ -58,6 +60,7 @@ function ValueChip({ value, stage, more }: { value: string; stage?: DesignStage 
       >
         {s && <Box component="span" sx={{ color: s.color, fontSize: "0.7rem" }}>{s.mark}</Box>}
         {value}
+        {feel && <Box component="span" sx={{ color: MUTED, fontWeight: 600, fontSize: "0.7rem" }}>· {feel}</Box>}
       </Box>
     </Tooltip>
   );
@@ -86,6 +89,7 @@ const CUT_REASON: Record<string, string> = {
   fading: "starting to fade",
   declining: "selling less now",
   saturated: "too many designs, each sells little",
+  climate: "too heavy / warm for this season's weather",
 };
 
 function seasonText(c: DesignProductCard, reference: string): string {
@@ -176,6 +180,7 @@ function cardAbout(card: DesignProductCard, rank: number, reference: string, sea
       out: (n) => `out of trend (far below its best of the last 6 months), still used by ${n} designs — don't add new ones`,
       fading: (n) => `starting to fade (its part of sales dropped in the last 4 weeks), ${n} designs`,
       declining: (n) => `sold well before but is selling less now, ${n} designs`,
+      climate: (n) => `too heavy / warm for this season's weather, ${n} designs — pick a lighter fabric`,
     };
     sections.push({
       heading: "Make more / Cut back",
@@ -232,7 +237,7 @@ function ProductCard({ card, rank, reference, seasonLabel }: { card: DesignProdu
         )}
         {card.use.fabric.length > 0 && (
           <Row label="Fabrics">
-            {card.use.fabric.map((u) => <ValueChip key={u.value} value={u.value} stage={u.stage} more={more.has(`fabric:${u.value}`)} />)}
+            {card.use.fabric.map((u) => <ValueChip key={u.value} value={u.value} stage={u.stage} more={more.has(`fabric:${u.value}`)} feel={u.feel} />)}
           </Row>
         )}
         {details.length > 0 && (
@@ -415,16 +420,11 @@ export default function ProductCards({ season }: { season: DesignSeason }) {
                             <Stack direction="row" spacing={0.5} sx={{ alignItems: "center", mb: 0.5 }}>
                               <Typography variant="caption" sx={{ width: 44, flexShrink: 0, color: MUTED, fontWeight: 700 }}>Fabrics</Typography>
                               <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5 }}>
-                                {card.use.fabric.map((item) => <ValueChip key={item.value} value={item.value} stage={item.stage} more={more.has(`fabric:${item.value}`)} />)}
+                                {card.use.fabric.map((item) => <ValueChip key={item.value} value={item.value} stage={item.stage} more={more.has(`fabric:${item.value}`)} feel={item.feel} />)}
                               </Box>
                             </Stack>
                           )}
                           {details.length > 0 && <Typography variant="caption" sx={{ color: MUTED, display: "block", mt: 0.25 }}>Details: <Box component="span" sx={{ color: "text.primary", fontWeight: 600 }}>{details.join(" · ")}</Box></Typography>}
-                          {[...card.use.colour, ...card.use.fabric].some((item) => item.fromAll) && (
-                            <Typography variant="caption" sx={{ color: MUTED, display: "block", mt: 0.25, fontStyle: "italic" }}>
-                              {[card.use.colour.some((i) => i.fromAll) && "colours", card.use.fabric.some((i) => i.fromAll) && "fabrics"].filter(Boolean).join(" and ")} from all products — too few {card.subCategory} designs selling to rank them
-                            </Typography>
-                          )}
                           {card.use.colour.length === 0 && card.use.fabric.length === 0 && <Typography variant="caption" sx={{ color: MUTED }}>Too little data to recommend features.</Typography>}
                         </TableCell>
                         <TableCell sx={{ minWidth: 145 }}>

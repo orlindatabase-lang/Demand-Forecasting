@@ -657,3 +657,15 @@ def test_design_ideas_rank_launch_combinations_and_skip_bad_parts():
     # a fading fabric is skipped
     assert not any(i["fabric"] == "Rayon" for i in
                    ds._design_ideas(block, joined_all, launch, ranked, {"fabric": {"Rayon": "fading"}}, {}))
+
+
+def test_climate_fit_keeps_heavy_fabrics_out_of_hot_seasons():
+    assert ds.fabric_feel("Cotton") == "light" and ds.fabric_feel("Velvet") == "heavy" and ds.fabric_feel("Silk") == "medium"
+    assert ds.climate_fit("S3", "Velvet") == "poor" and ds.climate_fit("S2", "Denim") == "poor"
+    assert ds.climate_fit("S1", "Velvet") == "good" and ds.climate_fit("S4", "Velvet") == "ok"
+    rows = [{"value": "Velvet", "score": 90}, {"value": "Silk", "score": 80}, {"value": "Cotton", "score": 72}]
+    # summer: Velvet dropped; Silk counts 80 x 0.85 = 68 < Cotton 72, so Cotton comes first
+    assert [x["value"] for x in ds._climate_ranked("S3", rows)] == ["Cotton", "Silk"]
+    # winter: nothing changes
+    assert [x["value"] for x in ds._climate_ranked("S1", rows)] == ["Velvet", "Silk", "Cotton"]
+    assert all(ds.SEASON_CLIMATE[c]["climate"] for c in ("S1", "S2", "S3", "S4"))

@@ -418,7 +418,7 @@ def get_design_suggestions(wait: bool = False) -> dict:
 
 
 # Bump when the method changes, so a result saved by older code is rebuilt.
-_METHOD_VERSION = "2026-12-29 seasonal pattern + season move, new design ideas, next-season model check"
+_METHOD_VERSION = "2026-12-29 climate fit for fabrics on product cards"
 
 
 def _result_stamp(data) -> dict:
@@ -782,6 +782,7 @@ def _design_ideas(block: dict, joined_all, launch: dict[str, float], ranked_all:
     lf["y"] = [y for _, y in rows]
     mu = float(lf["y"].mean())
     lf = lf[lf["subCategory"].isin(cards) & (lf["fabric"] != "")]
+    lf = lf[[climate_fit(block.get("season", ""), f) != "poor" for f in lf["fabric"]]]   # too heavy for the season
     if lf.empty or mu <= 0:
         return []
     off_vals = {(a, v) for a, by in (off or {}).items() for v in by}
@@ -858,6 +859,7 @@ def _season_block(role, code, year, sales, styles, price, snap, model, trend=Non
         "label": season_label(code, year),
         "months": season_dates_text(code, year),
         "occasion": SEASONS[code]["occasion"],
+        "climate": {k: SEASON_CLIMATE[code][k] for k in ("climate", "advice")} if code in SEASON_CLIMATE else None,
         "start": start.isoformat(),
         "end": end.isoformat(),
         "reference": season_label(code, ref_year) if ref_year is not None else "",
@@ -2060,6 +2062,58 @@ def _drivers(model, code: str, rankings: dict | None = None) -> list[dict]:
 # --------------------------------------------------------------------------- #
 CARD_COLOURS = 4
 CARD_FABRICS = 2
+
+# Climate fit for fabrics (2026-12-29, user-requested: "for pre summer and
+# summer the fabric suggestion must be as per the climate temperature, like
+# light weight fabric which is comfortable in that climate"). Each fabric gets
+# a feel - light (thin, breathable), medium, or heavy / warm (thick or not
+# breathable) - and each season a climate. On the product cards a fabric that
+# is "poor" for the season is not suggested (it moves to Cut back, "too heavy
+# for the season") and an "ok" one counts CLIMATE_OK_FACTOR of its score when
+# the fabrics are picked, so light fabrics come first in hot seasons. Fabrics
+# not listed count as medium. Rule-based, from garment know-how - not learnt
+# from our sales.
+FABRIC_FEEL = {
+    # light: thin, airy, breathable - comfortable in heat and humidity
+    **dict.fromkeys(("Cotton", "Cotton Print", "Cotton Line", "Cotton Checks", "Cotton Blend", "Dhabu Cotton",
+                     "Dhabu Cotton Print", "Muslin", "Rayon", "Rayon Line", "Viscose", "Viscose Blend", "Chiffon",
+                     "Georgette", "Malchanderi", "Pc Cotton", "Poly Cotton"), "light"),
+    # heavy / warm: thick, or synthetic that does not breathe - traps heat
+    **dict.fromkeys(("Velvet", "Denim", "Polyester"), "heavy"),
+    # everything else (Silk, Crepe, Chinon, Organza, Satin, Poly blends, ...) = medium
+}
+SEASON_CLIMATE = {
+    "S1": {"climate": "Winter - cool to cold (about 10-25 °C in the north)",
+           "advice": "Warm and rich fabrics welcome; light cotton still fine for the warmer south",
+           "fit": {"light": "good", "medium": "good", "heavy": "good"}},
+    "S2": {"climate": "Pre-summer - warming up fast (about 25-38 °C)",
+           "advice": "Prefer light, breathable fabrics; avoid heavy or heat-trapping ones",
+           "fit": {"light": "good", "medium": "ok", "heavy": "poor"}},
+    "S3": {"climate": "Peak summer and monsoon - hot and humid (about 32-45 °C)",
+           "advice": "Light, breathable, quick-drying fabrics only; avoid heavy or heat-trapping ones",
+           "fit": {"light": "good", "medium": "ok", "heavy": "poor"}},
+    "S4": {"climate": "Late monsoon into festive - warm and humid (about 28-35 °C)",
+           "advice": "Light to medium fabrics; festive silks are fine, heavy fabrics only near Diwali",
+           "fit": {"light": "good", "medium": "good", "heavy": "ok"}},
+}
+CLIMATE_OK_FACTOR = 0.85
+
+
+def fabric_feel(fabric: str) -> str:
+    return FABRIC_FEEL.get(fabric, "medium")
+
+
+def climate_fit(code: str, fabric: str) -> str:
+    """good / ok / poor - how comfortable ``fabric`` is in season ``code``'s climate."""
+    return SEASON_CLIMATE.get(code, {}).get("fit", {}).get(fabric_feel(fabric), "good")
+
+
+def _climate_ranked(code: str, rows: list[dict]) -> list[dict]:
+    """Fabric rows without the ones "poor" for the season, re-ordered by score
+    with "ok" ones counting CLIMATE_OK_FACTOR (stable: same order otherwise)."""
+    kept = [x for x in rows if climate_fit(code, x["value"]) != "poor"]
+    factor = {"good": 1.0, "ok": CLIMATE_OK_FACTOR}
+    return sorted(kept, key=lambda x: -(x.get("score") or 0) * factor[climate_fit(code, x["value"])])
 CARD_MIXES = 3
 CARD_DETAILS = ("embroidery", "neck", "sleeve", "topType")
 # Existing-style recommendations use the same features shown on a product
@@ -2141,11 +2195,15 @@ def _products(block: dict, sc_rank: dict, model, code: str, joined_all, stages: 
             from_all = not rows
             if from_all:
                 rows = fallback(attr)
+            if attr == "fabric":   # climate fit: no too-heavy fabric, light ones first in hot seasons
+                rows = _climate_ranked(code, rows)
             chosen = rows[:k]
             for o in make_more:   # a Make more value is always one to use
                 if o["attribute"] == attr and o["value"] not in {x["value"] for x in chosen}:
                     chosen += [x for x in rows if x["value"] == o["value"]]
             use[attr] = [{"value": x["value"], "stage": x.get("stage"), "trend": x["trend"],
+                          **({"climate": climate_fit(code, x["value"]), "feel": fabric_feel(x["value"])}
+                             if attr == "fabric" else {}),
                           **({"fromAll": True} if from_all else {})} for x in chosen]
         details = {}
         for attr in CARD_DETAILS:
@@ -2161,7 +2219,7 @@ def _products(block: dict, sc_rank: dict, model, code: str, joined_all, stages: 
             # The same source as the listed values: the product's own ranking,
             # or the business-wide fallback when they came from all products.
             wide_c = ([x for x in r.get("colour", []) if usable(x)] or fallback("colour"))[:12]
-            wide_f = ([x for x in r.get("fabric", []) if usable(x)] or fallback("fabric"))[:6]
+            wide_f = _climate_ranked(code, [x for x in r.get("fabric", []) if usable(x)] or fallback("fabric"))[:6]
             listed = {(c["value"], f["value"]) for c in use["colour"] for f in use["fabric"]}
             cands = [{"season": code, "category": cat, "subCategory": sc, "colour": c["value"], "fabric": f["value"],
                       **{k: details.get(k, "Unknown") for k in CARD_DETAILS}, "priceBand": 2.0, "ageQuarters": 2.0,
@@ -2185,6 +2243,9 @@ def _products(block: dict, sc_rank: dict, model, code: str, joined_all, stages: 
             for x in r.get(attr, []):
                 if x.get("stage") in ("fading", "out") and x["activeStyles"] >= MIN_STYLES and (attr, x["value"]) not in used:
                     cut.append({"attribute": attr, "value": x["value"], "reason": x["stage"], "styles": x["activeStyles"]})
+        for x in r.get("fabric", []):   # still made here but too heavy / hot for this season's climate
+            if climate_fit(code, x["value"]) == "poor" and x["activeStyles"] >= MIN_STYLES and ("fabric", x["value"]) not in used:
+                cut.append({"attribute": "fabric", "value": x["value"], "reason": "climate", "styles": x["activeStyles"]})
         for o in mine:
             if o["type"] in ("declining", "saturated") and (o["attribute"], o["value"]) not in used:
                 cut.append({"attribute": o["attribute"], "value": o["value"], "reason": o["type"], "styles": o["styles"]})

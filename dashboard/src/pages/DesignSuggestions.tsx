@@ -373,6 +373,7 @@ export default function DesignSuggestions() {
             {season && (
               <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap", rowGap: 1 }}>
                 <Chip size="small" label={season.occasion} sx={{ fontWeight: 700, bgcolor: ACCENT_SOFT, color: ACCENT }} />
+                {season.climate && <Chip size="small" variant="outlined" label={`Climate: ${season.climate.climate}`} />}
                 {season.reference && <Chip size="small" label={`Compared with ${season.reference}`} variant="outlined" />}
                 {data.tierStyles !== undefined && (
                   <Chip
@@ -382,6 +383,11 @@ export default function DesignSuggestions() {
                   />
                 )}
               </Stack>
+            )}
+            {season?.climate && (
+              <Typography variant="caption" sx={{ display: "block", color: "text.secondary", mt: 0.75 }}>
+                <b>Fabric for the weather:</b> {season.climate.advice}. Fabrics too heavy for this weather are left out of the suggestions.
+              </Typography>
             )}
           </Stack>
           {season && <SeasonView key={season.role} season={season} trending={data.trendingNow} lifecycle={data.lifecycle} view={view} window={data.window} />}

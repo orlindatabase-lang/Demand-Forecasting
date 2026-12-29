@@ -415,7 +415,9 @@ export interface DesignProductCard {
   use: {
     // fromAll: the product had too few designs selling to rank it, so the value comes from all products.
     colour: { value: string; stage: DesignStage | "none" | null; trend: number | null; fromAll?: boolean }[];
-    fabric: { value: string; stage: DesignStage | "none" | null; trend: number | null; fromAll?: boolean }[];
+    // climate: how comfortable the fabric is in this season's climate; feel: light / medium / heavy
+    fabric: { value: string; stage: DesignStage | "none" | null; trend: number | null; fromAll?: boolean;
+      climate?: "good" | "ok" | "poor"; feel?: "light" | "medium" | "heavy" }[];
     details: Partial<Record<"embroidery" | "neck" | "sleeve" | "topType", string>>;
   };
   mixes: { colour: string; fabric: string; tried: boolean; level: DesignLevel; vsAveragePct: number }[];
@@ -528,6 +530,7 @@ export interface DesignSeason {
   label: string;
   months: string;
   occasion: string;
+  climate?: { climate: string; advice: string } | null; // the season's weather and what fabrics suit it
   start: string;
   end: string;
   reference: string;
