@@ -40,6 +40,7 @@ import ImageNotSupportedIcon from "@mui/icons-material/ImageNotSupported";
 import PageHeader from "@/components/common/PageHeader";
 import RefreshButton from "@/components/common/RefreshButton";
 import PageTabs from "@/components/common/PageTabs";
+import EventDetailsDialog from "@/components/common/EventDetailsDialog";
 import { LoadingSkeleton, ErrorState } from "@/components/common/StateViews";
 import { rowsToCsv, downloadCsv } from "@/components/common/ExportButton";
 import {
@@ -541,10 +542,12 @@ function EventPanel({
   kind,
   label,
   event,
+  onOpen,
 }: {
   kind: "festival" | "sale";
   label: string;
   event: UpcomingEventOutlook | null;
+  onOpen?: () => void; // makes the card clickable (opens its details)
 }) {
   const accent = kind === "festival" ? FESTIVAL_ACCENT : SALE_ACCENT;
   // Darker shade of the accent for text on the card's light tint (readability).
@@ -570,7 +573,31 @@ function EventPanel({
   const names = event.eventName.split(" + ").map((n) => n.trim()).filter(Boolean);
 
   return (
-    <Paper variant="outlined" sx={{ flex: 1, minWidth: { xs: 0, md: 320 }, overflow: "hidden", display: "flex", borderColor: COLORS.border, borderRadius: "10px" }}>
+    <Paper
+      variant="outlined"
+      {...(onOpen
+        ? {
+            role: "button",
+            tabIndex: 0,
+            "aria-label": `${label}: show details`,
+            onClick: onOpen,
+            onKeyDown: (e: React.KeyboardEvent) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onOpen();
+              }
+            },
+          }
+        : {})}
+      sx={{
+        flex: 1, minWidth: { xs: 0, md: 320 }, overflow: "hidden", display: "flex", borderColor: COLORS.border, borderRadius: "10px",
+        ...(onOpen && {
+          cursor: "pointer",
+          transition: "border-color 120ms, box-shadow 120ms",
+          "&:hover, &:focus-visible": { borderColor: accent, boxShadow: `0 0 0 1px ${accent}`, outline: "none" },
+        }),
+      }}
+    >
       <Box
         sx={{
           flex: 1,
@@ -639,6 +666,11 @@ function EventPanel({
             before this event
           </Typography>
         )}
+        {onOpen && (
+          <Typography variant="caption" sx={{ color: accentText, fontWeight: 700, display: "block", mt: 0.5, fontSize: "0.7rem" }}>
+            Click to see all upcoming {kind === "sale" ? "sales" : "festivals"} ›
+          </Typography>
+        )}
       </Box>
 
     </Paper>
@@ -646,12 +678,22 @@ function EventPanel({
 }
 
 function FestivalCard({ outlook }: { outlook: FestivalOutlook | null }) {
+  const [saleOpen, setSaleOpen] = useState(false);
+  const [festivalOpen, setFestivalOpen] = useState(false);
   if (!outlook) return null;
+  const sale = outlook.upcomingSale;
+  const festival = outlook.upcomingFestival;
   return (
-    <Stack direction={{ xs: "column", md: "row" }} spacing={1.5} sx={{ mb: 1.5 }}>
-      <EventPanel kind="festival" label="Upcoming Festival" event={outlook.upcomingFestival} />
-      <EventPanel kind="sale" label="Upcoming Sale" event={outlook.upcomingSale} />
-    </Stack>
+    <>
+      <Stack direction={{ xs: "column", md: "row" }} spacing={1.5} sx={{ mb: 1.5 }}>
+        <EventPanel kind="festival" label="Upcoming Festival" event={festival} onOpen={festival ? () => setFestivalOpen(true) : undefined} />
+        <EventPanel kind="sale" label="Upcoming Sale" event={sale} onOpen={sale ? () => setSaleOpen(true) : undefined} />
+      </Stack>
+      {sale && <EventDetailsDialog open={saleOpen} onClose={() => setSaleOpen(false)} sales={outlook.upcomingSales ?? []} weddingDays={outlook.weddingDays ?? []} />}
+      {festival && (
+        <EventDetailsDialog kind="festival" open={festivalOpen} onClose={() => setFestivalOpen(false)} sales={outlook.upcomingFestivals ?? []} />
+      )}
+    </>
   );
 }
 

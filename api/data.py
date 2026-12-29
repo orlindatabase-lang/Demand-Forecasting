@@ -3227,6 +3227,9 @@ def get_festival_outlook(top_n: int = 5) -> FestivalOutlook:
     outlook = FestivalOutlook(
         upcomingFestival=_upcoming_event_outlook("festival", top_n),
         upcomingSale=_upcoming_event_outlook("sale", top_n),
+        upcomingSales=festival_calendar.upcoming_sales(today),
+        upcomingFestivals=festival_calendar.upcoming_festivals(today),
+        weddingDays=festival_calendar.wedding_days(today),
     )
     _FESTIVAL_OUTLOOK_CACHE = (_DATA_VERSION, today, top_n, outlook)
     return outlook

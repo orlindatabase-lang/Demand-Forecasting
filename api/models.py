@@ -173,6 +173,17 @@ class UpcomingEventOutlook(BaseModel):
     topColors: list[FestivalColorSales] = []
 
 
+class UpcomingSaleItem(BaseModel):
+    """One platform sale in the next 12 months (festival_calendar.upcoming_sales)."""
+    name: str        # sale name without the platform tag, e.g. "Amazon Republic Day Sale"
+    platform: str    # Amazon / Flipkart / Myntra / Meesho / Shopify
+    start: str       # ISO date
+    end: str         # ISO date
+    days: int
+    status: str = ""  # "estimated" = dates not announced yet (from past years); "" / "observed" / "confirmed ..." otherwise
+    running: bool = False  # already on today
+
+
 class FestivalOutlook(BaseModel):
     """The next upcoming Festival and the next upcoming Sale, from the real
     festival/sale calendar (festival_calendar.py) - shown as two distinct
@@ -184,6 +195,12 @@ class FestivalOutlook(BaseModel):
     every year."""
     upcomingFestival: UpcomingEventOutlook | None
     upcomingSale: UpcomingEventOutlook | None
+    # Every platform sale in the next 12 months, for the by-platform / by-month view (2026-12-29).
+    upcomingSales: list[UpcomingSaleItem] = []
+    # Every festival in the next 12 months (festival_calendar.upcoming_festivals); platform is ""
+    upcomingFestivals: list[UpcomingSaleItem] = []
+    # Wedding days per month in the next 12 months (Wedding_Days_2027.csv): [{"month": "2027-01", "days": 9}]
+    weddingDays: list[dict] = []
 
 
 class WeeklyGridResponse(BaseModel):

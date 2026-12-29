@@ -587,3 +587,73 @@ def test_brief_card_mixes_use_the_fallback_values():
     sc_rank = {"Gown": {"rankings": {"colour": [], "fabric": []}, "stage": "steady"}}
     card = ds._products(block, sc_rank, {"model": _FakeModel(), "cap": 1000.0}, "S2", joined_all, {}, 10.0)[0]
     assert [m["colour"] for m in card["mixes"]] == ["Maroon", "Blue"]
+
+
+def test_season_moves_compare_last_years_season_with_the_one_before():
+    sales, styles = _off_season_sales()
+    moves = ds._season_moves(sales, styles, "S2", 2026)
+    assert "fabric" in moves and "Velvet" in moves["fabric"]
+    v = moves["fabric"]["Velvet"]
+    assert v["from"] == "S1 2025-26" and v["to"] == "S2 2026"
+    assert v["ratio"] == round(v["shareIn"] / v["shareBefore"], 2) and v["ratio"] <= ds.OFF_SEASON_RATIO
+    assert ds._season_moves(sales, styles, "S3", 2026) == {}
+
+
+def test_rank_rows_carry_the_season_move_and_explain_big_ones():
+    joined = pd.DataFrame({"units": [100.0, 120.0, 90.0, 80.0], "colour": ["Red", "Red", "Blue", "Blue"],
+                           "subCategory": "Kurta"}, index=["A", "B", "C", "D"])
+    trend = {s: (50.0, 40.0, 50.0, 40.0, 0.0) for s in joined.index}
+    mv = {"Red": {"from": "S1 2025-26", "to": "S2 2026", "shareBefore": 10.0, "shareIn": 20.0, "ratio": 2.0}}
+    rows = ds._rank_attribute("colour", joined, joined, joined["units"].sum(), joined["units"].sum(), 97.5, {},
+                              trend=trend, weights=ds.WEIGHTS_UPCOMING, moves=mv)
+    by = {r["value"]: r for r in rows}
+    assert by["Red"]["seasonMove"]["ratio"] == 2.0 and by["Blue"]["seasonMove"] is None
+    assert "rose 2.0x from S1 2025-26 into S2 2026" in by["Red"]["reasons"]
+    assert "rose" not in by["Blue"]["reasons"]
+
+
+def test_season_pattern_lists_stronger_and_weaker_values():
+    def row(v, lift, units=500, last=True):
+        return {"value": v, "lift": lift, "units": units, "styles": 4, "share": 5.0, "lastSeason": last,
+                "seasonMove": None, "stage": "steady", "nowShare": 3.0, "offSeason": None}
+    ranked = {"colour": [row("Pink", 1.6), row("Red", 0.4), row("Grey", 1.0), row("Tiny", 3.0, units=10),
+                         row("New", 2.0, last=False), row("Rose", 1.2)]}
+    pat = ds._season_pattern(ranked)
+    assert [r["value"] for r in pat["colour"]["stronger"]] == ["Pink", "Rose"]   # biggest first; small / new left out
+    assert [r["value"] for r in pat["colour"]["weaker"]] == ["Red"]
+    assert "fabric" not in pat
+
+
+def test_design_ideas_rank_launch_combinations_and_skip_bad_parts():
+    rows = []
+    for i in range(10):   # Anarkali + Silk + Coding: strong new designs
+        rows.append({"style": f"A{i}", "subCategory": "Anarkali", "fabric": "Silk", "embroidery": "Coding", "y": 400.0})
+    for i in range(10):   # Anarkali + Cotton: weak
+        rows.append({"style": f"C{i}", "subCategory": "Anarkali", "fabric": "Cotton", "embroidery": "", "y": 80.0})
+    for i in range(4):    # Kurta + Velvet: good sales but Velvet is off-season
+        rows.append({"style": f"V{i}", "subCategory": "Kurta", "fabric": "Velvet", "embroidery": "", "y": 500.0})
+    for i in range(3):    # Kurta + Rayon: good, 3 launches
+        rows.append({"style": f"R{i}", "subCategory": "Kurta", "fabric": "Rayon", "embroidery": "", "y": 450.0})
+    for i in range(6):    # Dress: not a suggested product
+        rows.append({"style": f"D{i}", "subCategory": "Dress", "fabric": "Silk", "embroidery": "", "y": 100.0})
+    frame = pd.DataFrame(rows).set_index("style")
+    launch = frame["y"].to_dict()
+    joined_all = frame.drop(columns="y")
+    card = lambda sc: {"subCategory": sc, "category": "Ethnic", "stage": "trending",
+                       "use": {"colour": [{"value": "Red"}], "details": {"neck": "Round Neck", "sleeve": "3/4 Sleeve"}}}
+    block = {"products": [card("Anarkali"), card("Kurta")], "reference": "S2 2026"}
+    ranked = {"subCategory": [{"value": "Anarkali", "lastSeason": True, "lift": 1.3, "seasonMove": {"ratio": 1.5}, "stage": "steady"}],
+              "fabric": [], "embroidery": []}
+    ideas = ds._design_ideas(block, joined_all, launch, ranked, {"fabric": {}}, {"fabric": {"Velvet": {}}})
+    combos = [(i["subCategory"], i["fabric"]) for i in ideas]
+    assert ("Anarkali", "Silk") in combos and ("Kurta", "Rayon") in combos
+    assert ("Anarkali", "Cotton") not in combos and ("Kurta", "Velvet") not in combos
+    assert not any(i["subCategory"] == "Dress" for i in ideas)
+    silk = next(i for i in ideas if i["fabric"] == "Silk")
+    assert silk["confidence"] == "strong" and silk["launches"] == 10 and silk["colours"] == ["Red"]
+    assert silk["seasonal"]["subCategory"] == {"lift": 1.3, "move": 1.5, "stage": "steady"}
+    assert "1.30x its usual share in S2 2026" in silk["reasons"]
+    assert next(i for i in ideas if i["fabric"] == "Rayon")["confidence"] == "good"
+    # a fading fabric is skipped
+    assert not any(i["fabric"] == "Rayon" for i in
+                   ds._design_ideas(block, joined_all, launch, ranked, {"fabric": {"Rayon": "fading"}}, {}))

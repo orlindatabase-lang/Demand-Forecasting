@@ -80,6 +80,20 @@ export interface UpcomingEventOutlook {
 export interface FestivalOutlook {
   upcomingFestival: UpcomingEventOutlook | null;
   upcomingSale: UpcomingEventOutlook | null;
+  upcomingSales?: UpcomingSaleItem[]; // every platform sale in the next 12 months
+  upcomingFestivals?: UpcomingSaleItem[]; // every festival in the next 12 months (platform "")
+  weddingDays?: { month: string; days: number }[]; // wedding days per month, next 12 months
+}
+
+/** One platform sale in the next 12 months (festival / sale calendar). */
+export interface UpcomingSaleItem {
+  name: string; // e.g. "Amazon Republic Day Sale"
+  platform: string; // Amazon / Flipkart / Myntra / Meesho / Shopify
+  start: string; // ISO date
+  end: string;
+  days: number;
+  status: string; // "estimated" = dates not announced yet
+  running: boolean; // on today
 }
 
 export interface WeeklyGridTotals {
@@ -326,6 +340,46 @@ export interface DesignRankItem {
   lastSeason?: boolean; // false = not sold in last year's same season
   stage?: DesignStage | "none" | null; // trend stage (Category / Sub Category / Colour / Fabric); suggestions are trending / in trend only
   spike?: DesignSpike | null; // sudden jump in its share of sales in one report week (window.spike.week)
+  seasonMove?: DesignSeasonMove | null; // last year: its share in the season before vs in this season
+}
+/** Last year: a value's share in the season before vs in this season (e.g. S1 2025-26 -> S2 2026). */
+export interface DesignSeasonMove {
+  from: string;
+  to: string;
+  shareBefore: number;
+  shareIn: number;
+  ratio: number | null; // shareIn / shareBefore; null = did not sell in the season before
+}
+/** One value of "Last year's seasonal pattern". */
+export interface DesignPatternItem {
+  value: string;
+  units: number;
+  styles: number;
+  share: number; // % of last year's same season
+  lift: number; // that share / its usual share
+  seasonMove?: DesignSeasonMove | null;
+  stage?: DesignStage | "none" | null;
+  nowShare: number;
+  offSeason: boolean;
+}
+/** A new design idea (upcoming season): a Sub Category x Fabric x Embroidery combination new designs did well in. */
+export interface DesignIdea {
+  subCategory: string;
+  category: string;
+  fabric: string;
+  embroidery: string; // "" = none listed
+  colours: string[];
+  neck: string;
+  sleeve: string;
+  topType: string;
+  launches: number;
+  avgLaunchUnits: number; // pieces per new design in its first launchWeeks weeks
+  vsAverage: number; // vs the average new design (shrunk)
+  averageNewDesign: number;
+  confidence: "strong" | "good" | "test";
+  seasonal: Record<string, { lift: number; move: number | null; stage?: DesignStage | "none" | null } | null>;
+  productStage?: DesignStage | "none" | null;
+  reasons: string;
 }
 export interface DesignSpike {
   ratio: number | null; // share in the spike week / share of the 4 report weeks before (null = new)
@@ -492,6 +546,10 @@ export interface DesignSeason {
     featureGuide: { attribute: string; strength: "strong" | "some" | "weak"; corr: number }[];
   };
   drivers: DesignDriver[];
+  // Last year's same season, per feature: values stronger / weaker than their usual share.
+  seasonPattern?: Record<string, { stronger: DesignPatternItem[]; weaker: DesignPatternItem[] }>;
+  // Upcoming season: new design ideas from new designs' first weeks.
+  designIdeas?: DesignIdea[];
   recommendedStyles?: DesignRecommendedStyle[];
   // The report weeks behind expectedSale; normally 9 fixed calendar report weeks.
   expectedSaleWindow?: {
@@ -549,6 +607,8 @@ export interface DesignSuggestionsResponse {
     params?: Record<string, string | number>;
     paramSetsTried?: number;
     topPickHitPct?: number | null; // % of predicted top-20% designs that really were top 20% (out-of-sample)
+    // Fair check: trained without the latest completed season, tested on it.
+    nextSeasonCheck?: { testSeason: string; trainedOn: string[]; wape: number; baselineWape: number; topPickHitPct: number | null };
     allTiersWape?: number;
     trainingTiers?: string[];
     focusTiers?: string[];

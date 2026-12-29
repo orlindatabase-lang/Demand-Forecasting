@@ -175,3 +175,110 @@ def unconfirmed(start: date, end: date) -> list[tuple[str, date, date, str]]:
     with _LOCK:
         return [e for e in _EVENTS if e[3] == "sale" and start <= e[1] <= end
                 and _STATUS.get((e[0], e[1])) == "estimated"]
+
+
+PLATFORM_ORDER = ("Amazon", "Flipkart", "Myntra", "Meesho", "Shopify")
+
+# Myntra's own provisional 2027 calendar and wedding days per month
+# (2026-12-29, user-requested: from "Myntra-Target analysis-2027.xlsx", sheet
+# "Sheet7" - calendar only, no targets). Used for the Upcoming Sale list
+# ONLY: for the years it covers it replaces the main CSV's estimated Myntra
+# rows there. The forecast's festival / sale boosts still read the main CSV.
+_MYNTRA_PATH = _CSV_PATH.parent / "Myntra_Sale_Calendar_2027.csv"
+_WEDDING_PATH = _CSV_PATH.parent / "Wedding_Days_2027.csv"
+
+
+def _myntra_calendar() -> list[tuple[str, date, date, str]]:
+    """[(name, start, end, status)] from Myntra_Sale_Calendar_2027.csv; [] if missing."""
+    if not _MYNTRA_PATH.exists():
+        return []
+    out = []
+    try:
+        with _MYNTRA_PATH.open(encoding="utf-8-sig", newline="") as f:
+            for row in csv.DictReader(f):
+                name = (row.get("Sale_Name") or "").strip()
+                if not name:
+                    continue
+                out.append((name, datetime.strptime(row["Start_date"].strip(), "%d-%m-%Y").date(),
+                            datetime.strptime(row["End_date"].strip(), "%d-%m-%Y").date(),
+                            (row.get("Status") or "").strip().lower()))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[festival_calendar] failed to read {_MYNTRA_PATH.name}: {exc!r}", file=sys.stderr)
+        return []
+    return out
+
+
+def wedding_days(as_of: date, days_ahead: int = 365) -> list[dict]:
+    """[{"month": "2027-01", "days": 9}] - wedding days per month (Wedding_Days_2027.csv)
+    for the months from ``as_of``'s month to ``days_ahead`` days ahead."""
+    from datetime import timedelta
+    if not _WEDDING_PATH.exists():
+        return []
+    first, last = as_of.strftime("%Y-%m"), (as_of + timedelta(days=days_ahead)).strftime("%Y-%m")
+    try:
+        with _WEDDING_PATH.open(encoding="utf-8-sig", newline="") as f:
+            rows = [(r["Month"].strip(), int(float(r["Wedding_days"]))) for r in csv.DictReader(f) if r.get("Month")]
+    except Exception as exc:  # noqa: BLE001
+        print(f"[festival_calendar] failed to read {_WEDDING_PATH.name}: {exc!r}", file=sys.stderr)
+        return []
+    return [{"month": m, "days": n} for m, n in sorted(rows) if first <= m <= last]
+
+
+def split_name(name: str) -> tuple[str, str]:
+    """("Amazon Republic Day Sale", "Amazon") from "Amazon Republic Day Sale (Amazon)"."""
+    if name.endswith(")") and "(" in name:
+        i = name.rfind("(")
+        return name[:i].strip(), name[i + 1:-1].strip()
+    return name.strip(), ""
+
+
+def upcoming_festivals(as_of: date, days_ahead: int = 365) -> list[dict]:
+    """Every festival still running on ``as_of`` or starting within ``days_ahead``
+    days (2026-12-29, user-requested: the Upcoming Festival card opens this list),
+    sorted by start. Same shape as upcoming_sales(), with platform "" ."""
+    from datetime import timedelta
+    _ensure_loaded()
+    until = as_of + timedelta(days=days_ahead)
+    with _LOCK:
+        events = list(_EVENTS)
+    out = [{
+        "name": split_name(name)[0], "platform": "", "start": start.isoformat(), "end": end.isoformat(),
+        "days": (end - start).days + 1, "status": _STATUS.get((name, start), ""), "running": start <= as_of,
+    } for name, start, end, cat in events if cat == "festival" and end >= as_of and start <= until]
+    out.sort(key=lambda e: (e["start"], e["name"]))
+    return out
+
+
+def upcoming_sales(as_of: date, days_ahead: int = 365) -> list[dict]:
+    """Every platform sale still running on ``as_of`` or starting within
+    ``days_ahead`` days (2026-12-29, user-requested: the Upcoming section by
+    platform and by month), sorted by start. Each: name (without the platform
+    tag), platform, start / end (ISO), days, status ("estimated" = dates not
+    announced yet, from past years; "provisional" = Myntra's own provisional
+    calendar), running (already on as of ``as_of``). Myntra rows for the years
+    in Myntra_Sale_Calendar_2027.csv come from that file instead of the CSV."""
+    from datetime import timedelta
+    _ensure_loaded()
+    until = as_of + timedelta(days=days_ahead)
+    with _LOCK:
+        events = list(_EVENTS)
+    myntra = _myntra_calendar()
+    myntra_years = {st.year for _n, st, _e, _s in myntra}
+    out = []
+    for name, start, end, cat in events:
+        if cat != "sale" or end < as_of or start > until:
+            continue
+        title, platform = split_name(name)
+        if platform == "Myntra" and start.year in myntra_years:
+            continue   # replaced by Myntra's own calendar below
+        out.append({
+            "name": title, "platform": platform or "Other", "start": start.isoformat(), "end": end.isoformat(),
+            "days": (end - start).days + 1, "status": _STATUS.get((name, start), ""), "running": start <= as_of,
+        })
+    for name, start, end, status in myntra:
+        if end < as_of or start > until:
+            continue
+        out.append({"name": name, "platform": "Myntra", "start": start.isoformat(), "end": end.isoformat(),
+                    "days": (end - start).days + 1, "status": status, "running": start <= as_of})
+    out.sort(key=lambda e: (e["start"], PLATFORM_ORDER.index(e["platform"]) if e["platform"] in PLATFORM_ORDER else 99))
+    return out

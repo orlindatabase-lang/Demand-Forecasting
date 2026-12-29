@@ -175,6 +175,26 @@ WEIGHTS_UPCOMING_NO_CURRENT = {"perStyle": 0.25, "lift": 0.20, "momentum": 0.10}
 # 4.1% of sales), Green and Print.
 OFF_SEASON_RATIO = 0.2
 OFF_SEASON_MIN_UNITS = 200
+# Last year's seasonal pattern (2026-12-29, user-requested: apply the seasonal
+# analysis, combination check and design ideas to this module, no agent).
+# Season move = a value's share of sales in last year's same season vs the
+# season just before it (e.g. S1 2025-26 -> S2 2026); shown with every value
+# that sold MOVE_MIN_UNITS pieces in either season. Information only: in our
+# backtest last year's seasonal rises seldom repeated (2 of 44), so it is not
+# added to the upcoming score.
+MOVE_MIN_UNITS = 100
+MOVE_STRONG = 1.3             # share rose >= this x (or fell to <= 1/this x) = worth a reason line
+PATTERN_ATTRS = ("subCategory", "colour", "fabric", "embroidery", "neck", "sleeve")
+PATTERN_UP, PATTERN_DOWN = 1.15, 0.85   # lift (vs its usual share) that counts as stronger / weaker this season
+PATTERN_TOP = 6               # values listed per attribute and direction
+# New design ideas (upcoming season): Sub Category x Fabric x Embroidery
+# combinations, judged by how new designs with that combination sold in their
+# first LAUNCH_WEEKS weeks (shrunk toward the average new design, PRIOR_STYLES).
+IDEA_MIN_RATIO = 1.15         # must beat the average new design by this much
+IDEA_STRONG_N, IDEA_GOOD_N = 8, 3   # launches behind a "strong" / "good" idea; fewer = "test"
+IDEA_STRONG_RATIO = 1.3
+IDEAS_MAX, IDEAS_PER_PRODUCT = 10, 2
+IDEA_CONF_WEIGHT = {"strong": 1.0, "good": 0.9, "test": 0.75}
 STAGE_SCORE = {"trending": 1.0, "steady": 2 / 3, "fading": 1 / 3, "out": 0.0}
 # Suggestions (2026-10-10, user-requested): only values that are Trending or
 # In trend are suggested - cards, combinations, design direction, Design more.
@@ -398,7 +418,7 @@ def get_design_suggestions(wait: bool = False) -> dict:
 
 
 # Bump when the method changes, so a result saved by older code is rebuilt.
-_METHOD_VERSION = "2026-12-28 upcoming new-design brief (current + launch history), off-season block, Diwali-aligned S4/S1"
+_METHOD_VERSION = "2026-12-29 seasonal pattern + season move, new design ideas, next-season model check"
 
 
 def _result_stamp(data) -> dict:
@@ -685,6 +705,143 @@ def _off_season(sales, styles, code: str, ref_year: int) -> dict[str, dict[str, 
     return out
 
 
+def _season_moves(sales, styles, code: str, ref_year: int) -> dict[str, dict[str, dict]]:
+    """{attr: {value: {"from", "to", "shareBefore", "shareIn", "ratio"}}} - how
+    each value's share of sales moved from the season before ``code`` into
+    ``code`` in its reference occurrence (last year). Only values with
+    MOVE_MIN_UNITS pieces and MIN_STYLES selling styles in either season;
+    ratio is None when it did not sell in the season before. Shares are within
+    the attribute's filled values (as _off_season)."""
+    prev_code, prev_year = previous_season(code, ref_year)
+    before = sales[(sales["season"] == prev_code) & (sales["seasonYear"] == prev_year)]
+    during = sales[(sales["season"] == code) & (sales["seasonYear"] == ref_year)]
+    if before.empty or during.empty:
+        return {}
+    labels = {"from": season_label(prev_code, prev_year), "to": season_label(code, ref_year)}
+    out: dict[str, dict[str, dict]] = {}
+    for attr in (*RANKED, *DIRECTION[2:]):
+        if attr not in styles.columns:
+            continue
+        value_of = styles[attr]
+        b = before.assign(value=before["style"].map(value_of)).dropna(subset=["value"])
+        d = during.assign(value=during["style"].map(value_of)).dropna(subset=["value"])
+        b, d = b[b["value"] != ""], d[d["value"] != ""]
+        tb, td = float(b["qty"].sum()), float(d["qty"].sum())
+        if tb <= 0 or td <= 0:
+            continue
+        ub, ud = b.groupby("value")["qty"].sum(), d.groupby("value")["qty"].sum()
+        sb = b[b["qty"] > 0].groupby("value")["style"].nunique()
+        sd = d[d["qty"] > 0].groupby("value")["style"].nunique()
+        for value in set(ub.index) | set(ud.index):
+            u_b, u_d = float(ub.get(value, 0.0)), float(ud.get(value, 0.0))
+            if max(u_b, u_d) < MOVE_MIN_UNITS or max(int(sb.get(value, 0)), int(sd.get(value, 0))) < MIN_STYLES:
+                continue
+            share_b, share_d = u_b / tb, u_d / td
+            out.setdefault(attr, {})[str(value)] = {
+                **labels, "shareBefore": round(share_b * 100, 2), "shareIn": round(share_d * 100, 2),
+                "ratio": round(share_d / share_b, 2) if share_b > 0 else None}
+    return out
+
+
+def _season_pattern(ranked_all: dict[str, list[dict]]) -> dict[str, dict[str, list[dict]]]:
+    """{attr: {"stronger": rows, "weaker": rows}} - last year's same season:
+    the values (still on sale now) whose share was well above / below their
+    usual share (lift, PATTERN_UP / PATTERN_DOWN), biggest difference first,
+    with their season move and how they sell now."""
+    out = {}
+    for attr in PATTERN_ATTRS:
+        rows = [r for r in ranked_all.get(attr, []) if r["lastSeason"] and r["units"] >= MOVE_MIN_UNITS]
+
+        def item(r: dict) -> dict:
+            return {"value": r["value"], "units": r["units"], "styles": r["styles"], "share": r["share"],
+                    "lift": r["lift"], "seasonMove": r.get("seasonMove"), "stage": r.get("stage"),
+                    "nowShare": r["nowShare"], "offSeason": bool(r.get("offSeason"))}
+
+        up = sorted((r for r in rows if r["lift"] >= PATTERN_UP), key=lambda r: -r["lift"])[:PATTERN_TOP]
+        down = sorted((r for r in rows if r["lift"] <= PATTERN_DOWN), key=lambda r: r["lift"])[:PATTERN_TOP]
+        if up or down:
+            out[attr] = {"stronger": [item(r) for r in up], "weaker": [item(r) for r in down]}
+    return out
+
+
+def _design_ideas(block: dict, joined_all, launch: dict[str, float], ranked_all: dict[str, list[dict]],
+                  stages: dict, off: dict) -> list[dict]:
+    """New design ideas for the upcoming season: one per Sub Category x Fabric
+    x Embroidery combination whose NEW designs sold best in their first
+    LAUNCH_WEEKS weeks (shrunk toward the average new design), within the
+    suggested products (block["products"]). Skips off-season values and
+    fading / out-of-trend fabrics. Colours, neck and sleeve come from the
+    product's card. Confidence from the launches behind it: strong / good /
+    test. Last year's seasonal pattern of each part is attached as context."""
+    import pandas as pd
+    cards = {c["subCategory"]: c for c in block.get("products", [])}
+    rows = [(st, launch[st]) for st in joined_all.index if st in launch]
+    if not cards or len(rows) < 20:
+        return []
+    lf = joined_all.loc[[st for st, _ in rows], ["subCategory", "fabric", "embroidery"]].copy()
+    lf["y"] = [y for _, y in rows]
+    mu = float(lf["y"].mean())
+    lf = lf[lf["subCategory"].isin(cards) & (lf["fabric"] != "")]
+    if lf.empty or mu <= 0:
+        return []
+    off_vals = {(a, v) for a, by in (off or {}).items() for v in by}
+    info_of = {a: {r["value"]: r for r in ranked_all.get(a, [])} for a in ("subCategory", "fabric", "embroidery")}
+
+    def season_of_part(attr: str, value: str) -> dict | None:
+        r = info_of[attr].get(value)
+        if not r or not r["lastSeason"]:
+            return None
+        mv = r.get("seasonMove") or {}
+        return {"lift": r["lift"], "move": mv.get("ratio"), "stage": r.get("stage")}
+
+    ideas = []
+    for (sc, fab, emb), g in lf.groupby(["subCategory", "fabric", "embroidery"]):
+        n = int(len(g))
+        avg = float(g["y"].mean())
+        ratio = (float(g["y"].sum()) + PRIOR_STYLES * mu) / (n + PRIOR_STYLES) / mu
+        if ratio < IDEA_MIN_RATIO:
+            continue
+        if any((a, v) in off_vals for a, v in (("subCategory", sc), ("fabric", fab), ("embroidery", emb)) if v):
+            continue
+        if stages.get("fabric", {}).get(fab) in ("fading", "out"):
+            continue
+        conf = ("strong" if n >= IDEA_STRONG_N and ratio >= IDEA_STRONG_RATIO
+                else "good" if n >= IDEA_GOOD_N else "test")
+        card = cards[sc]
+        det = card["use"].get("details", {})
+        seasonal = {a: season_of_part(a, v) for a, v in (("subCategory", sc), ("fabric", fab), ("embroidery", emb)) if v}
+        why = [f"{n} new design{'s' if n != 1 else ''} with this combination sold {avg:,.0f} pieces each in their first "
+               f"{LAUNCH_WEEKS} weeks ({ratio:.1f}x the average new design, {mu:,.0f})"]
+        for a, label in (("subCategory", sc), ("fabric", fab), ("embroidery", emb)):
+            si = seasonal.get(a)
+            if si and si["lift"] >= PATTERN_UP:
+                why.append(f"{label} was {si['lift']:.2f}x its usual share in {block.get('reference', 'last year')}")
+            elif si and si["lift"] <= PATTERN_DOWN:
+                why.append(f"{label} was weaker in {block.get('reference', 'last year')} ({si['lift']:.2f}x its usual share)")
+        if card.get("stage") in ("trending", "steady"):
+            why.append(f"{sc} is {'trending' if card['stage'] == 'trending' else 'in trend'} now")
+        ideas.append({
+            "subCategory": sc, "category": card.get("category", ""), "fabric": fab, "embroidery": emb,
+            "colours": [c["value"] for c in card["use"].get("colour", [])][:3],
+            "neck": det.get("neck", ""), "sleeve": det.get("sleeve", ""), "topType": det.get("topType", ""),
+            "launches": n, "avgLaunchUnits": int(round(avg)), "vsAverage": round(ratio, 2),
+            "averageNewDesign": int(round(mu)), "confidence": conf, "seasonal": seasonal,
+            "productStage": card.get("stage"), "reasons": "; ".join(why),
+            "_order": ratio * IDEA_CONF_WEIGHT[conf],
+        })
+    ideas.sort(key=lambda i: -i["_order"])
+    out, per = [], {}
+    for i in ideas:
+        if per.get(i["subCategory"], 0) >= IDEAS_PER_PRODUCT:
+            continue
+        per[i["subCategory"]] = per.get(i["subCategory"], 0) + 1
+        i.pop("_order")
+        out.append(i)
+        if len(out) >= IDEAS_MAX:
+            break
+    return out
+
+
 def _season_block(role, code, year, sales, styles, price, snap, model, trend=None, lifecycle=None, spikes=None,
                   mom=None, style_expected=None, expected_window=None, style_weekly=None,
                   launch=None) -> dict:  # spikes: kept for callers; shown in Trend status
@@ -731,6 +888,7 @@ def _season_block(role, code, year, sales, styles, price, snap, model, trend=Non
     stages = _stage_maps(lifecycle)
     # Upcoming season only: values last year's season change says are off-season.
     off = _off_season(sales, styles, code, ref_year) if role == "upcoming" else {}
+    moves = _season_moves(sales, styles, code, ref_year)   # last year's season move, both seasons
     block["offSeason"] = [{"attribute": a, "value": v, **info} for a, by in off.items() for v, info in by.items()]
     if launch is not None:
         block["newDesign"] = {
@@ -742,10 +900,11 @@ def _season_block(role, code, year, sales, styles, price, snap, model, trend=Non
     for attr in (*RANKED, *DIRECTION[2:]):
         ranked_all[attr] = _rank_attribute(attr, joined, joined_all, season_total, all_total, mu, mom,
                                            trend=trend, weights=weights, stage_of=stages.get(attr),
-                                           off_season=off.get(attr), launch=launch)
+                                           off_season=off.get(attr), launch=launch, moves=moves.get(attr))
         block["rankings"][attr] = [r for r in ranked_all[attr] if _suggestable(r)]
+    block["seasonPattern"] = _season_pattern(ranked_all)
     # The same scoring inside every sub category - the base of every product card.
-    sc_rank = _subcategory_rankings(joined, joined_all, mom, trend, weights, stages, off, launch)
+    sc_rank = _subcategory_rankings(joined, joined_all, mom, trend, weights, stages, off, launch, moves)
     block["opportunities"] = _opportunities(joined, mu, mom, trend=trend, joined_all=joined_all,
                                             weights=weights, role=role, sc_rank=sc_rank)
     if model:
@@ -753,6 +912,8 @@ def _season_block(role, code, year, sales, styles, price, snap, model, trend=Non
     active_now = [v[0] for v in trend.values() if _active(v)] if trend else []
     avg_now = sum(active_now) / max(1, len(active_now))         # last-4-weeks units of an average selling design
     block["products"] = _products(block, sc_rank, model, code, joined_all, stages, avg_now)
+    if launch is not None:
+        block["designIdeas"] = _design_ideas(block, joined_all, launch, ranked_all, stages, off)
     # Every Trend status attribute (incl. neck, which the model's stage features leave out).
     feature_stages = {a: {r["value"]: r["stage"] for r in (lifecycle or {}).get(a, [])} for a in TREND_STATUS_ATTRS}
     block["recommendedStyles"] = _recommended_styles(
@@ -989,7 +1150,7 @@ def _pct_rank(values: list[float]) -> list[float]:
 
 
 def _rank_attribute(attr, joined, joined_all, season_total, all_total, mu, mom, trend=None, weights=None,
-                    scope=None, stage_of=None, off_season=None, launch=None) -> list[dict]:
+                    scope=None, stage_of=None, off_season=None, launch=None, moves=None) -> list[dict]:
     """Rank one attribute's values for a season.
 
     With current sales (``trend``, 2026-10-09, user-requested: "the design
@@ -1012,6 +1173,7 @@ def _rank_attribute(attr, joined, joined_all, season_total, all_total, mu, mom, 
     trend = trend or {}
     current = bool(trend)
     off_season = off_season or {}
+    moves = moves or {}
     launch = launch or {}
     launched = [launch[s] for s in joined_all.index if s in launch]
     mu_launch = sum(launched) / len(launched) if launched else 0.0
@@ -1065,6 +1227,7 @@ def _rank_attribute(attr, joined, joined_all, season_total, all_total, mu, mom, 
             "lastSeason": bool(has_ref),
             "stage": None if stage_of is None else stage_of.get(str(value), "none"),
             "offSeason": off_season.get(str(value)),
+            "seasonMove": moves.get(str(value)),
             "launches": len(new_units),
             "launchPerDesign": None if launch_per is None else round(float(launch_per), 1),
         })
@@ -1127,6 +1290,12 @@ def _reasons(r: dict) -> str:
     if r.get("launches", 0) >= MIN_STYLES and r.get("launchPerDesign") is not None:
         parts.append(f"new designs with it sold {r['launchPerDesign']:,.0f} pieces each in their first "
                      f"{LAUNCH_WEEKS} weeks ({r['launches']} launched)")
+    mv = r.get("seasonMove")
+    if mv and mv.get("ratio") is not None and not r.get("offSeason"):
+        if mv["ratio"] >= MOVE_STRONG:
+            parts.append(f"last year its share rose {mv['ratio']:.1f}x from {mv['from']} into {mv['to']}")
+        elif mv["ratio"] <= 1 / MOVE_STRONG:
+            parts.append(f"last year its share fell to {mv['ratio']:.1f}x from {mv['from']} into {mv['to']}")
     off = r.get("offSeason")
     if off:
         parts.append(f"off-season: last year its share fell from {off['shareBefore']:.1f}% ({off['from']}) "
@@ -1140,7 +1309,7 @@ def _reasons(r: dict) -> str:
 # Opportunities: Sub Category x Colour and Sub Category x Fabric
 # --------------------------------------------------------------------------- #
 def _subcategory_rankings(joined, joined_all, mom, trend, weights, stages=None, off_season=None,
-                          launch=None) -> dict[str, dict]:
+                          launch=None, moves=None) -> dict[str, dict]:
     """{sub category: {"rankings": {attr: rows}, "avgNow", "avgLast"}} - every
     colour / fabric / detail scored with the SAME method as the ranked cards,
     but within the sub category (its share, its averages). The trend stage and
@@ -1158,7 +1327,7 @@ def _subcategory_rankings(joined, joined_all, mom, trend, weights, stages=None, 
         rankings = {attr: _rank_attribute(attr, j_sc, a_sc, season_total, all_total, mu, mom,
                                           trend=trend, weights=weights, scope=list(a_sc.index),
                                           stage_of=stages.get(attr), off_season=off_season.get(attr),
-                                          launch=launch)
+                                          launch=launch, moves=(moves or {}).get(attr))
                     for attr in DIRECTION if attr in a_sc.columns}
         now_units = sum(trend.get(st, (0.0, 0.0))[0] for st in a_sc.index)
         active = sum(1 for st in a_sc.index if _active(trend.get(st, (0.0, 0.0))))
@@ -1664,6 +1833,9 @@ def _train_model(sales, styles, price, snap: date, focus: set | None = None):
         final, info = _quick_fit(X, y, df["style"], df["focus"].to_numpy(), cap, CatBoostRegressor, Pool,
                                  df["occ"].to_numpy())
         info = {**base_info, **info}
+    check = _next_season_check(df, occ, (tuned or {}).get("params"), CatBoostRegressor, Pool)
+    if check:
+        info["nextSeasonCheck"] = check
     shap = final.get_feature_importance(Pool(X, y, cat_features=_FEATURES), type="ShapValues")
     print(f"[design_suggest] CatBoost on {len(df):,} style-season rows - {info['validation']}: "
           f"WAPE {info['holdoutWape']:.1f}% vs {info['baselineWape']:.1f}% for a flat average", file=sys.stderr)
@@ -1671,6 +1843,41 @@ def _train_model(sales, styles, price, snap: date, focus: set | None = None):
         "model": final, "rows": df, "shap": shap[:, :-1], "bands": bands,
         "cap": cap, "needsTuning": tuned is None,
         "info": info,
+    }
+
+
+def _next_season_check(df, occ, params, CatBoostRegressor, Pool) -> dict | None:
+    """Fair "predict the next season" check (2026-12-29): train on every
+    completed season except the latest, test on the latest - the way the page
+    is used. The cross-validation figures above mix seasons, so they read
+    higher. Scored on the focus-tier rows; None if there is too little data."""
+    import numpy as np
+    order = sorted(occ, key=lambda t: (t[1], _ORDER.index(t[0])))
+    if len(order) < 3:
+        return None
+    last = f"{order[-1][0]} {order[-1][1]}"
+    test = (df["occ"] == last).to_numpy()
+    if test.sum() < 50 or (~test).sum() < 200:
+        return None
+    X, y = df[_FEATURES + _NUMERIC], df["y"]
+    p = {**_BASE_PARAMS, **(params or {**_DEFAULT_PARAMS, "iterations": 500})}
+    try:
+        m = CatBoostRegressor(**p)
+        m.fit(Pool(X[~test], y[~test], cat_features=_FEATURES))
+        pred = m.predict(X[test])
+    except Exception as exc:  # noqa: BLE001 - a failed check must not stop the page
+        print(f"[design_suggest] next-season check failed: {exc!r}", file=sys.stderr)
+        return None
+    focus = df["focus"].to_numpy()[test]
+    yt = y.to_numpy()[test]
+    yf, pf = yt[focus], pred[focus]
+    train_mean = float(y[~test].mean())
+    return {
+        "testSeason": season_label(order[-1][0], order[-1][1]),
+        "trainedOn": [season_label(s, yr) for s, yr in order[:-1]],
+        "wape": round(float(np.abs(yf - pf).sum() / max(1e-9, yf.sum()) * 100), 1),
+        "baselineWape": round(float(np.abs(yf - train_mean).sum() / max(1e-9, yf.sum()) * 100), 1),
+        "topPickHitPct": _top_pick_hit(yf, pf, df["occ"].to_numpy()[test][focus]),
     }
 
 

@@ -165,6 +165,23 @@ def _suggestion_section() -> str:
         off = s.get("offSeason") or []
         if off:
             lines.append("Avoid (sold poorly in this season last year): " + ", ".join(f"{o['attribute']} {o['value']}" for o in off))
+        ideas = s.get("designIdeas") or []
+        if ideas:
+            lines.append("New design ideas (from new designs' first 8 weeks): # | Sub Category | Fabric | Embroidery | Colours | "
+                         "Neck / Sleeve | New designs | Pieces each | vs average new design | Confidence | Why")
+            for k, i in enumerate(ideas, 1):
+                lines.append(f"{k} | {i['subCategory']} | {i['fabric']} | {i['embroidery'] or '-'} | {', '.join(i['colours']) or '-'} | "
+                             f"{i['neck'] or '-'} / {i['sleeve'] or '-'} | {i['launches']} | {_n(i['avgLaunchUnits'])} | "
+                             f"{i['vsAverage']:.2f}x | {i['confidence']} | {i['reasons']}")
+        pat = s.get("seasonPattern") or {}
+        if pat and s.get("reference"):
+            lines.append(f"Last year's seasonal pattern ({s['reference']}): value x its usual share (season move from the season before)")
+            for attr, v in pat.items():
+                def fmt(items):
+                    return ", ".join(f"{x['value']} {x['lift']:.2f}x" + (f" (moved {x['seasonMove']['ratio']}x)"
+                                     if x.get("seasonMove") and x["seasonMove"].get("ratio") is not None else "")
+                                     for x in items) or "-"
+                lines.append(f"{attr}: stronger {fmt(v.get('stronger', []))} | weaker {fmt(v.get('weaker', []))}")
         rec = s.get("recommendedStyles") or []
         if rec:
             lines.append(f"Styles to push (top {min(40, len(rec))}): Style | Sub Category | Colour | Expected sale | Features matched")
