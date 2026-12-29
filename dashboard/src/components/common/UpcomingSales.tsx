@@ -13,6 +13,17 @@ function utc(iso: string): Date {
 function day(iso: string, year = false): string {
   return utc(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", ...(year ? { year: "numeric" } : {}), timeZone: "UTC" });
 }
+/** "9 – 18 Jan 2027", "27 Feb – 8 Mar 2027", "15 Jan 2027" */
+function range(s: UpcomingSaleItem): string {
+  const a = utc(s.start), b = utc(s.end);
+  if (s.days <= 1) return day(s.start, true);
+  if (a.getUTCFullYear() !== b.getUTCFullYear()) return `${day(s.start, true)} – ${day(s.end, true)}`;
+  if (a.getUTCMonth() === b.getUTCMonth()) return `${a.getUTCDate()} – ${day(s.end, true)}`;
+  return `${day(s.start)} – ${day(s.end, true)}`;
+}
+function monthShort(key: string): string {
+  return utc(`${key}-01`).toLocaleDateString("en-GB", { month: "short", timeZone: "UTC" });
+}
 function monthLabel(key: string): string {
   return utc(`${key}-01`).toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
 }
@@ -46,9 +57,7 @@ export default function UpcomingSales({
     [sales, platform, month],
   );
   if (sales.length === 0) return null;
-  const allEstimated = sales.every((s) => s.status === "estimated");
   const weddings = weddingDays.filter((w) => !month || w.month === month);
-  const hasMyntraPlan = sales.some((s) => s.status === "provisional");
 
   return (
     <Paper variant="outlined" sx={{ px: 2, py: 1.25, mb: 1.5, borderColor: COLORS.border, borderRadius: "10px" }}>
@@ -77,7 +86,8 @@ export default function UpcomingSales({
         <Table size="small" stickyHeader sx={{ "& td, & th": { py: 0.5, fontSize: "0.8rem" } }}>
           <TableHead>
             <TableRow sx={{ "& th": REPORT_HEAD_SX }}>
-              <TableCell sx={{ width: 230 }}>DATE</TableCell>
+              <TableCell sx={{ width: 190 }}>DATE</TableCell>
+              <TableCell align="right" sx={{ width: 60 }}>DAYS</TableCell>
               {isSale && <TableCell sx={{ width: 120 }}>PLATFORM</TableCell>}
               <TableCell>{isSale ? "SALE EVENT" : "FESTIVAL"}</TableCell>
             </TableRow>
@@ -85,19 +95,15 @@ export default function UpcomingSales({
           <TableBody>
             {rows.length === 0 && (
               <TableRow>
-                <TableCell colSpan={isSale ? 3 : 2} sx={{ color: MUTED }}>
+                <TableCell colSpan={isSale ? 4 : 3} sx={{ color: MUTED }}>
                   {isSale ? "No sale for this platform in this month." : "No festival in this month."}
                 </TableCell>
               </TableRow>
             )}
             {rows.map((s) => (
               <TableRow key={`${s.name}-${s.start}`} hover>
-                <TableCell sx={{ whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
-                  {day(s.start)}{s.days > 1 ? ` – ${day(s.end, true)}` : `, ${utc(s.start).getUTCFullYear()}`}
-                  <Box component="span" sx={{ color: MUTED }}> · {s.days} day{s.days === 1 ? "" : "s"}</Box>
-                  {!allEstimated && s.status === "estimated" && <Box component="span" sx={{ color: MUTED }}> (est.)</Box>}
-                  {s.status === "provisional" && <Box component="span" sx={{ color: MUTED }}> (Myntra plan)</Box>}
-                </TableCell>
+                <TableCell sx={{ whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>{range(s)}</TableCell>
+                <TableCell align="right" sx={{ color: MUTED, fontVariantNumeric: "tabular-nums" }}>{s.days}</TableCell>
                 {isSale && <TableCell sx={{ fontWeight: 700 }}>{s.platform}</TableCell>}
                 <TableCell>
                   {saleName(s)}
@@ -108,29 +114,27 @@ export default function UpcomingSales({
           </TableBody>
         </Table>
       </Box>
-      {allEstimated && (
-        <Typography variant="caption" sx={{ color: MUTED, display: "block", mt: 0.75 }}>
-          {isSale ? "All dates are estimated from past years; platforms have not announced them yet." : "All dates are estimated."}
-        </Typography>
-      )}
-      {!allEstimated && (hasMyntraPlan || sales.some((s) => s.status === "estimated")) && (
-        <Typography variant="caption" sx={{ color: MUTED, display: "block", mt: 0.75 }}>
-          {hasMyntraPlan ? "Myntra dates are from Myntra's provisional 2027 calendar. " : ""}
-          {isSale ? "(est.) = estimated from past years; the platform has not announced it yet." : "(est.) = estimated date."}
-        </Typography>
-      )}
       {weddings.length > 0 && (
-        <Box sx={{ mt: 1.25 }}>
+        <Box sx={{ mt: 1.5 }}>
           <Typography variant="caption" sx={{ fontWeight: 700, letterSpacing: 0.5, color: "text.secondary", fontSize: "0.68rem" }}>
-            WEDDING DAYS PER MONTH
+            WEDDING DAYS PER MONTH · {[...new Set(weddings.map((w) => w.month.slice(0, 4)))].join("–")}
           </Typography>
-          <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(170px, 1fr))", columnGap: 2, rowGap: 0.25, mt: 0.5 }}>
-            {weddings.map((w) => (
-              <Typography key={w.month} sx={{ fontSize: "0.8rem", fontVariantNumeric: "tabular-nums", color: w.days ? "text.primary" : MUTED }}>
-                {monthLabel(w.month)}: <b>{w.days}</b> wedding day{w.days === 1 ? "" : "s"}
-              </Typography>
-            ))}
-          </Box>
+          <Table size="small" sx={{ mt: 0.5, tableLayout: "fixed", "& td, & th": { py: 0.4, px: 0.5, fontSize: "0.78rem", textAlign: "center" } }}>
+            <TableHead>
+              <TableRow sx={{ "& th": REPORT_HEAD_SX }}>
+                {weddings.map((w) => <TableCell key={w.month}>{monthShort(w.month).toUpperCase()}</TableCell>)}
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              <TableRow>
+                {weddings.map((w) => (
+                  <TableCell key={w.month} sx={{ fontWeight: w.days ? 700 : 400, color: w.days ? "text.primary" : MUTED, fontVariantNumeric: "tabular-nums" }}>
+                    {w.days || "–"}
+                  </TableCell>
+                ))}
+              </TableRow>
+            </TableBody>
+          </Table>
         </Box>
       )}
     </Paper>
