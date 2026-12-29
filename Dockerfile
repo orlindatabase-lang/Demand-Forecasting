@@ -19,7 +19,8 @@ COPY api/requirements.txt api/requirements.txt
 RUN pip install --no-cache-dir -r api/requirements.txt
 
 COPY api/ api/
-COPY SKU_Master_Data_Final_Cleaned.csv Indian_Festivals_Ecommerce_Sales_2025_2028.csv ./
+COPY SKU_Master_Data_Final_Cleaned.csv Indian_Festivals_Ecommerce_Sales_2025_2028.csv \
+     Myntra_Sale_Calendar_2027.csv Wedding_Days_2027.csv ./
 
 WORKDIR /app/api
 
