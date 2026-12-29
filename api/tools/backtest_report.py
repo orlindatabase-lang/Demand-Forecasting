@@ -2,8 +2,12 @@
 (2026-11-23, user-requested: "1st priority fix" - measure the forecast before
 changing it). Read-only: no production file, cache or model is changed.
 
-For each past cutoff date it does what the daily job would have done that day:
-truncate the sales history to the cutoff, re-fit the festival effects, train
+Since 2026-12-11 (user-requested) it follows the served forecast: every cutoff is
+the last day of a completed report week (data._forecast_through()), and "week"
+below means a report week (1-7, 8-15, 16-23, 24-month end), not Monday-Sunday.
+
+For each past cutoff date it does what the daily job does once that week has
+completed: truncate the sales history to the cutoff, re-fit the festival effects, train
 lgbm_forecast.compute_design() and build the published forecast (model blended
 with the run-rate, data._blend). Then it scores every forecast week that has
 real, matured sales, against two simple baselines:
@@ -35,7 +39,7 @@ Known limits (it is a reconstruction, not a replay):
   - Styles first sold after a cutoff are not forecast there, so not scored.
 
 Run (from the repo root):
-    venv/Scripts/python.exe api/tools/backtest_report.py            # 8 cutoffs, 27 days apart
+    venv/Scripts/python.exe api/tools/backtest_report.py            # 8 cutoffs, about 27 days apart
     venv/Scripts/python.exe api/tools/backtest_report.py --cutoffs 4 --every 21
     venv/Scripts/python.exe api/tools/backtest_report.py --refresh-data
 The sales history is fetched once and kept in api/.cache/backtest/sales.parquet
@@ -110,12 +114,13 @@ def model_first_week(last_date: date) -> date:
 
 
 def pick_cutoffs(max_date: date, n: int, every: int) -> list[date]:
-    """``n`` cutoffs ``every`` days apart, the newest one the last with at
-    least 4 served forecast weeks matured by ``max_date``."""
-    newest = max_date
-    while data._forecast_week_start(newest, 3) + timedelta(days=6 + data.MATURATION_DAYS) > max_date:
-        newest -= timedelta(days=1)
-    return sorted(newest - timedelta(days=every * i) for i in range(n))
+    """``n`` completed report weeks' last days, about ``every`` days apart, the
+    newest one the last with at least 4 report weeks matured by ``max_date``."""
+    through = lambda d: data._forecast_through(d + timedelta(days=data.WEEK_SETTLE_DAYS))  # noqa: E731
+    newest = through(max_date)
+    while data._report_week_parts(newest, 4)[3][1] + timedelta(days=data.MATURATION_DAYS) > max_date:
+        newest = through(newest - timedelta(days=1))
+    return sorted({through(newest - timedelta(days=every * i)) for i in range(n)})
 
 
 def tsb_rates(gross_weekly: pd.Series, last_week: date, first_sale: pd.Series) -> dict[str, float]:
@@ -142,7 +147,7 @@ def tsb_rates(gross_weekly: pd.Series, last_week: date, first_sale: pd.Series) -
     return dict(zip(m.index, np.nan_to_num(pr) * np.nan_to_num(z)))
 
 
-def run_cutoff(df: pd.DataFrame, gross_weekly: pd.Series, first_sale: pd.Series,
+def run_cutoff(df: pd.DataFrame, gross_weekly: pd.Series, gross_daily: pd.DataFrame, first_sale: pd.Series,
                cutoff: date, scoreable_until: date) -> pd.DataFrame:
     """One cutoff: train as of ``cutoff``, return one row per (Style, target
     week) with the actual and every method's forecast."""
@@ -160,31 +165,35 @@ def run_cutoff(df: pd.DataFrame, gross_weekly: pd.Series, first_sale: pd.Series,
     tsb = tsb_rates(gross_weekly, _monday(last_date) - timedelta(days=7), first_sale)
     gap = (served0 - model_first_week(last_date)).days // 7
     rows = []
-    for k in range(HORIZON):
-        target = served0 + timedelta(days=7 * k)
-        if target + timedelta(days=6 + data.MATURATION_DAYS) > scoreable_until:
+    for k, (start, end, parts) in enumerate(data._report_week_parts(cutoff, HORIZON)):
+        if end + timedelta(days=data.MATURATION_DAYS) > scoreable_until:
             break
-        mult = data._forecast_mult(last_date, target)   # festival x season build-up, as served
-        t = pd.Timestamp(target)
-        ly = pd.Timestamp(target - timedelta(weeks=52))
+        actual = gross_daily.loc[pd.Timestamp(start):pd.Timestamp(end)].sum()
+        ly = pd.Timestamp(start - timedelta(weeks=52))
+        last_year = gross_daily.loc[ly:pd.Timestamp(end - timedelta(weeks=52))].sum()
+        tsb_days = sum(n * mult for _, n, mult in parts) / 7
+
+        def model_only(weekly, nw):   # the run-rate for the days the model has no week for
+            return sum((weekly[i] if 0 <= i < len(weekly) else nw * mult) * n / 7 for i, n, mult in parts)
+
         for design, fc in forecasts.items():
             weekly = (fc or {}).get("weekly") or []
-            if k >= len(weekly):
+            if not weekly:
                 continue
             nw = float(naive.get(design, 0.0))
-            m_served = weekly[k]
-            m_aligned = weekly[k + gap] if k + gap < len(weekly) else None
+            aligned = weekly[gap:]
+            runrate = data._report_week_value(parts, [], nw)
             old_enough = design in first_sale.index and first_sale[design] <= ly
             rows.append({
-                "cutoff": cutoff, "design": design, "week": target, "horizon": k + 1,
-                "actual": float(gross_weekly.get((design, t), 0.0)),
-                "published": data._blend(m_served, nw, mult),
-                "published_aligned": data._blend(m_aligned, nw, mult),
-                "model": m_served,
-                "model_aligned": m_aligned if m_aligned is not None else m_served,
-                "runrate": data._blend(None, nw, mult),
-                "last_year": float(gross_weekly.get((design, ly), 0.0)) if old_enough else data._blend(None, nw, mult),
-                "tsb": tsb.get(design, 0.0) * mult,
+                "cutoff": cutoff, "design": design, "week": start, "horizon": k + 1,
+                "actual": float(actual.get(design, 0.0)),
+                "published": data._report_week_value(parts, weekly, nw),
+                "published_aligned": data._report_week_value(parts, aligned, nw),
+                "model": model_only(weekly, nw),
+                "model_aligned": model_only(aligned, nw),
+                "runrate": runrate,
+                "last_year": float(last_year.get(design, 0.0)) if old_enough else runrate,
+                "tsb": tsb.get(design, 0.0) * tsb_days,
             })
     out = pd.DataFrame(rows)
     print(f"[backtest] cutoff {cutoff} (data to {last_date}): {len(forecasts):,} Styles, "
@@ -265,6 +274,8 @@ def main() -> None:
     gross["qty"] = pd.to_numeric(gross["qty"], errors="coerce").fillna(0)
     gross["_week"] = gross["order_date"].dt.normalize() - pd.to_timedelta(gross["order_date"].dt.weekday, unit="D")
     gross_weekly = gross.groupby(["DESIGN_NO", "_week"])["qty"].sum()
+    gross_daily = gross.pivot_table(index=gross["order_date"].dt.normalize(), columns="DESIGN_NO", values="qty",
+                                    aggfunc="sum").fillna(0).sort_index()
     first_sale = gross.groupby("DESIGN_NO")["order_date"].min()
     max_date = df["order_date"].max().date()
 
@@ -276,7 +287,7 @@ def main() -> None:
     parts = []
     for cutoff in cutoffs:
         t0 = time.time()
-        parts.append(run_cutoff(df, gross_weekly, first_sale, cutoff, max_date))
+        parts.append(run_cutoff(df, gross_weekly, gross_daily, first_sale, cutoff, max_date))
         print(f"[backtest]   {time.time() - t0:.0f}s", file=sys.stderr)
     scored = pd.concat(parts, ignore_index=True)
     scored["tier"] = scored["design"].map(tier_of).fillna("Unclassified")

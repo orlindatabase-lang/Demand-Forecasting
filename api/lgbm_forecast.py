@@ -776,7 +776,7 @@ def _fit_direct_horizon_model(panel, id_col: str, target_col: str, feature_cols,
     return direct, direct_features, direct_cat_dtypes
 
 
-def compute(df_full) -> dict:
+def compute(df_full, through=None) -> dict:
     import numpy as np
     import pandas as pd
     import lightgbm as lgb
@@ -787,6 +787,8 @@ def compute(df_full) -> dict:
     clean[COL_ORDER_DATE] = pd.to_datetime(clean[COL_ORDER_DATE], errors="coerce")
     clean = clean.dropna(subset=[COL_ORDER_DATE])
     clean = clean[clean[COL_ORDER_DATE] <= pd.Timestamp.today().normalize()]
+    if through is not None:   # completed report weeks only (data._forecast_through())
+        clean = clean[clean[COL_ORDER_DATE] < pd.Timestamp(through) + pd.Timedelta(days=1)]
     clean = clean.drop_duplicates()
     for c in _ATTR_COLS:
         if c in clean.columns:
@@ -1168,7 +1170,7 @@ def compute(df_full) -> dict:
     return {s: {"weekly": v} for s, v in out.items() if s in active}
 
 
-def compute_design(df_full) -> dict:
+def compute_design(df_full, through=None) -> dict:
     import numpy as np
     import pandas as pd
     import lightgbm as lgb
@@ -1179,6 +1181,8 @@ def compute_design(df_full) -> dict:
     clean[COL_ORDER_DATE] = pd.to_datetime(clean[COL_ORDER_DATE], errors="coerce")
     clean = clean.dropna(subset=[COL_ORDER_DATE])
     clean = clean[clean[COL_ORDER_DATE] <= pd.Timestamp.today().normalize()]
+    if through is not None:   # completed report weeks only (data._forecast_through())
+        clean = clean[clean[COL_ORDER_DATE] < pd.Timestamp(through) + pd.Timedelta(days=1)]
     clean = clean.drop_duplicates()
     for c in _ATTR_COLS:
         if c in clean.columns:

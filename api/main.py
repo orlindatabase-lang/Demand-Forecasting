@@ -28,6 +28,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 # Load the data in the background (see data.start_background_load) so the
 # server opens its port at once instead of after the multi-minute BigQuery +
@@ -153,7 +154,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"https://[a-z0-9-]+-[a-z0-9]+\.[a-z0-9-]+\.run\.app|http://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+):\d+",
-    allow_methods=["GET"],
+    allow_methods=["GET", "POST"],  # POST: the data chatbot (/api/chat, JSON body)
     allow_headers=["*"],
 )
 
@@ -202,8 +203,8 @@ def refresh() -> dict:
 
 @app.post("/admin/forecast/latest/update", tags=["meta"])
 def update_latest_forecast() -> dict:
-    """Update the Latest forecast, which otherwise holds still (a data refresh
-    leaves it alone), to the current model's forecast. With SERVING_MODE=snapshot
+    """Update the Latest forecast now. Otherwise it holds still and updates by
+    itself when a report week completes. With SERVING_MODE=snapshot
     it starts the daily Cloud Run Job with that update; the API picks it up
     within SNAPSHOT_CHECK_SECS. Same 409 / 429 as /admin/refresh."""
     return _guarded_refresh(update_latest=True)
@@ -259,9 +260,10 @@ def get_latest_forecast(
     style: str = Query("", description="Only this Style (exact design number); blank = all"),
 ) -> ForecastTable:
     """Latest forecast: the forecast for the running week and the upcoming
-    weeks, per Style or Sub Category, per week and per month. Upcoming weeks
-    hold still until POST /admin/forecast/latest/update (heldOn = the last
-    update). Same numbers as the Weekly Sales Report's Forecast: Latest."""
+    weeks, per Style or Sub Category, per week and per month. Made from
+    completed report weeks only (1-7, 8-15, 16-23, 24-month end): it holds
+    still until the next one completes, or until POST
+    /admin/forecast/latest/update (heldOn = the last update). Same numbers as the Weekly Sales Report's Forecast: Latest."""
     return forecast_api.forecast_table("latest", groupBy, weeks, 0, category, subCategory, style)
 
 
@@ -451,6 +453,29 @@ def get_designs() -> dict:
     user-requested. See design_suggest.get_design_catalog()."""
     import design_suggest
     return design_suggest.get_design_catalog()
+
+
+class ChatTurn(BaseModel):
+    role: str = Field(pattern="^(user|model)$")
+    text: str = Field(max_length=4000)
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=20)
+
+
+@app.post("/api/chat", tags=["design"])
+def post_chat(req: ChatRequest) -> dict:
+    """Data chatbot (2026-12-29, user-requested): answers a question about the
+    Weekly Sales table and the Design Suggestion table with Google Gemini,
+    using a text snapshot of that data (see chat.py). Needs GEMINI_API_KEY in
+    api/.env. The browser keeps the conversation and sends recent turns back."""
+    import chat
+    try:
+        return chat.ask(req.question, [t.model_dump() for t in req.history])
+    except chat.ChatError as e:
+        raise HTTPException(status_code=e.status, detail=str(e)) from e
 
 
 @app.get("/api/design-suggestions", tags=["design"])

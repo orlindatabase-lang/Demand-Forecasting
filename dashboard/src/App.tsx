@@ -9,6 +9,7 @@ import DesignSuggestions from "@/pages/DesignSuggestions";
 import WeeklySalesGrid, { SharedOverview } from "@/pages/WeeklySalesGrid";
 import { ApiError } from "@/services/api";
 import { COLORS } from "@/theme/colors";
+import ChatAssistant from "@/components/common/ChatAssistant";
 
 const isLoadingResponse = (error: unknown) => error instanceof ApiError && error.status === 503;
 
@@ -88,6 +89,7 @@ export default function App() {
               </Box>
             </Box>
           </Box>
+          <ChatAssistant />
         </BrowserRouter>
       </ThemeProvider>
     </QueryClientProvider>

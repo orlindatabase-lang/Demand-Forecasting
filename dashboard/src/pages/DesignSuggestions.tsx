@@ -28,6 +28,7 @@ import AboutButton from "@/components/design/AboutButton";
 import TrendStatus from "@/components/design/TrendStatus";
 import ProductCards from "@/components/design/ProductCards";
 import RecommendedStyles from "@/components/design/RecommendedStyles";
+import TrendColours2027 from "@/components/design/TrendColours2027";
 import { RULES } from "@/components/design/TrendBadge";
 import type { AboutKey } from "@/components/design/aboutContent";
 import { LoadingSkeleton, ErrorState } from "@/components/common/StateViews";
@@ -303,6 +304,7 @@ function SeasonView({
           </Stack>
         </Paper>
       )}
+      <TrendColours2027 colours={lifecycle?.colour} />
     </Stack>
   );
 }
@@ -315,7 +317,9 @@ export default function DesignSuggestions() {
   const [params, setParams] = useSearchParams();
   const requestedView = params.get("view");
   const view: View = requestedView === "suggestion" || requestedView === "styles" ? requestedView : "analysis";
-  const season = data?.seasons.find((s) => s.role === role);
+  // Design Analysis is about what sells now: always the running season, no season buttons.
+  const analysis = view === "analysis";
+  const season = data?.seasons.find((s) => s.role === (analysis ? "running" : role));
   if (data?.rules) RULES.trendStrong = data.rules.trendStrong;
 
   return (
@@ -345,19 +349,27 @@ export default function DesignSuggestions() {
       ) : (
         <>
           <Stack direction={{ xs: "column", md: "row" }} spacing={2} sx={{ alignItems: { md: "center" }, mb: 2.5 }}>
-            <ToggleButtonGroup
-              exclusive
-              size="small"
-              value={role}
-              onChange={(_e, v) => v && setRole(v)}
-              sx={{ "& .MuiToggleButton-root": { textTransform: "none", fontWeight: 700, px: 2 } }}
-            >
-              {data.seasons.map((s) => (
-                <ToggleButton key={s.role} value={s.role} sx={{ "&.Mui-selected": { bgcolor: ACCENT, color: "#fff", "&:hover": { bgcolor: ACCENT } } }}>
-                  {s.role === "running" ? "This season" : "Next season"} · {s.label} ({s.months})
-                </ToggleButton>
-              ))}
-            </ToggleButtonGroup>
+            {analysis ? (
+              season && (
+                <Typography variant="body2" sx={{ fontWeight: 700, color: ACCENT }}>
+                  Current season · {season.label} ({season.months})
+                </Typography>
+              )
+            ) : (
+              <ToggleButtonGroup
+                exclusive
+                size="small"
+                value={role}
+                onChange={(_e, v) => v && setRole(v)}
+                sx={{ "& .MuiToggleButton-root": { textTransform: "none", fontWeight: 700, px: 2 } }}
+              >
+                {data.seasons.map((s) => (
+                  <ToggleButton key={s.role} value={s.role} sx={{ "&.Mui-selected": { bgcolor: ACCENT, color: "#fff", "&:hover": { bgcolor: ACCENT } } }}>
+                    {s.role === "running" ? "This season" : "Next season"} · {s.label} ({s.months})
+                  </ToggleButton>
+                ))}
+              </ToggleButtonGroup>
+            )}
             {season && (
               <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap", rowGap: 1 }}>
                 <Chip size="small" label={season.occasion} sx={{ fontWeight: 700, bgcolor: ACCENT_SOFT, color: ACCENT }} />

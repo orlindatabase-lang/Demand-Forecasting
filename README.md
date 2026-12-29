@@ -814,7 +814,8 @@ stateDiagram-v2
     Locked --> Locked: later refreshes or retrains never change it
 ```
 
-- **Upcoming and running weeks** follow the latest forecast on every refresh.
+- **Upcoming and running weeks** follow the Latest forecast. Sales refresh every day, but that
+  forecast is made from completed report weeks only, so it changes once, when a week completes.
 - **Completed weeks** are locked at the last value they had while they ran, so past
   weeks never change when the model is retrained.
 - A week first seen after it had already ended is locked at the value computed then.
@@ -935,6 +936,10 @@ flowchart TD
     E --> F3["Latest-week accuracy"]
     E --> F4["Per-catalog-tier accuracy"]
 ```
+
+For the style model (since 11 Dec 2026) the backtest follows the forecast itself: one forecast per
+completed report week, made from the sales up to that week's last day, and scored on the report
+weeks 1–7, 8–15, 16–23 and 24–month end. "Week 1" is the report week right after the forecast.
 
 | Evaluation | When | What it measures |
 |---|---|---|
@@ -1431,7 +1436,8 @@ Regression tests for the forecast fixes and these checks: `api/tests/test_foreca
 | `DATA_SOURCE` | `live` | `live` (BigQuery + ERP) or `csv` |
 | `FORECAST_MODEL` | `lgbm` | `lgbm` (ML models) or `naive` (baseline only) |
 | `FORECAST_BLEND` | `0.5` | Weight α of the model vs the naive run-rate (was 0.25 until 19 Oct 2026) |
-| `RUNNING_WEEK_PACE_DAYS` | `7` | The running week is shown as actual so far + this many days' average daily sales × the days left. Since 24 Oct 2026 this is also the value saved for the running week, so a completed week is locked at what it showed on its last day |
+| `WEEK_SETTLE_DAYS` | `1` | The forecast is made from completed report weeks only (1–7, 8–15, 16–23, 24–month end). A week is used once the sales reach this many days past its last day: week 8–15 once the sales of the 16th are in |
+| `RUNNING_WEEK_PACE_DAYS` | `0` | `0` (since 11 Dec 2026): the running week keeps its forecast all week. A number: it is shown as actual so far + that many days' average daily sales × the days left |
 | `HEALTH_STALE_DAYS`, `HEALTH_SPIKE_RATIO`, `HEALTH_ACCURACY_MIN` | `2`, `2.0`, `70` | Data-check thresholds: data age in days, a sale day vs a normal day, last completed week's accuracy % |
 | `FORECAST_2M_FREEZE` | `on` | `on`: the Frozen view also shows the next 3 months, each week frozen when it first comes within 3 months; `off`: completed weeks only |
 | `FESTIVAL_ON` | `runrate` | `runrate`: forecast = α · model + (1 − α) · naive · festival (the model already learns events); `both`: (α · model + (1 − α) · naive) · festival, the setup before 19 Oct 2026 |
@@ -1561,6 +1567,8 @@ two models. Measure it locally before choosing; 8 GiB may be too little.
 | `api/tests/test_forecast_freeze.py` | Unit tests: running weeks follow the live forecast, completed weeks lock, old locks reopen |
 | `api/tests/test_weekly_log.py` | Unit tests for the weekly production log |
 | | Run all: `python -m pytest api -q` |
+| `api/tools/backtest_report.py` | Retrain at the end of past report weeks and score the next 13 report weeks against simple baselines |
+| `api/tools/backtest_latest.py` | The Latest forecast of every finished report week, made from the weeks before it |
 | `api/tools/backtest_sweep.py` | Compare blend weights and festival on/off using saved snapshots |
 | `api/tools/retro_backtest.py` | Retrain the design model at past cut-off dates and score against real history |
 | `api/tools/check_month_total_bq.py` | Independent monthly Gross/Net total check against BigQuery |

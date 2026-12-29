@@ -391,3 +391,139 @@ def test_cloud_copy_of_an_erp_view_keeps_its_age(monkeypatch, tmp_path):
     monkeypatch.setattr(cache_sync, "_bucket", lambda: NS(list_blobs=lambda: [blob]))
     cache_sync.download_recent()
     assert (tmp_path / blob.name).stat().st_mtime == old.timestamp()
+
+
+# --- the forecast is made from completed report weeks only (2026-12-11) ------- #
+
+@pytest.mark.parametrize("snapshot,through", [
+    (date(2026, 12, 7), date(2026, 11, 30)),     # week 1-7 ended, its next day not in yet
+    (date(2026, 12, 8), date(2026, 12, 7)),
+    (date(2026, 12, 10), date(2026, 12, 7)),     # mid-week: still the last completed week
+    (date(2026, 12, 15), date(2026, 12, 7)),
+    (date(2026, 12, 16), date(2026, 12, 15)),
+    (date(2026, 12, 24), date(2026, 12, 23)),
+    (date(2027, 1, 1), date(2026, 12, 31)),
+    (date(2027, 3, 1), date(2027, 2, 28)),
+])
+def test_forecast_uses_completed_report_weeks_only(snapshot, through):
+    assert data._forecast_through(snapshot) == through
+
+
+def _running_week_forecast(monkeypatch, snapshot, naive, model):
+    """Style A's held forecast of the model weeks 7-13 and 14-20 Dec on ``snapshot``."""
+    monkeypatch.setattr(data, "SNAPSHOT_DATE", snapshot)
+    shift = (data._forecast_week_start(snapshot, 0) - data._forecast_week_start(date(2026, 12, 7), 0)).days // 7
+    series = data._design_weekly_series_preferred(
+        "A", ["A-M"], {}, {"A": {"weekly": [model] * (39 - shift)}}, {"A-M": naive})
+    held = data._LATEST_HOLD["A"]
+    return held["2026-12-07"], held["2026-12-14"], round(sum(series[:4]), 6)
+
+
+def test_forecast_holds_all_week_and_renews_when_the_week_completes(monkeypatch):
+    monkeypatch.setattr(data.festival, "festival_factor", lambda d: (1.0, None))
+    monkeypatch.setattr(data.festival, "season_ramp", lambda a, b: 1.0)
+    monkeypatch.setattr(data, "_LATEST_HOLD", {})
+    monkeypatch.setattr(data, "_LATEST_HOLD_ON", "")
+    monkeypatch.setattr(data, "_LATEST_HOLD_THROUGH", "")
+    monkeypatch.setattr(data, "_set_plan", lambda result: None)
+    monkeypatch.setattr(data, "_load_real_plan", lambda *a, **k: None)
+    for name in ("ACTIVE_FORECAST_MODEL", "_ACTIVE_FORECASTS", "_FC_WEEKLY_DESIGN", "FORECAST_SNAPSHOT"):
+        monkeypatch.setattr(data, name, getattr(data, name))
+
+    def publish(snapshot, model_day):
+        monkeypatch.setattr(data, "_snapshot_of", lambda df: snapshot)
+        data._publish_model_plan(None, {}, {}, model_day)
+        return data._LATEST_HOLD_THROUGH
+
+    assert publish(date(2026, 12, 8), "2026-12-07") == "2026-12-07"
+    first = _running_week_forecast(monkeypatch, date(2026, 12, 8), 70.0, 70.0)
+    # Daily refreshes of the same week: later cancellations, even over a Monday, change nothing.
+    for day in (9, 13, 14, 15):
+        publish(date(2026, 12, day), "2026-12-07")
+        assert _running_week_forecast(monkeypatch, date(2026, 12, day), 50.0, 50.0)[:2] == first[:2]
+    # The week completes: the old forecast stays until the new week's model is ready.
+    publish(date(2026, 12, 16), "2026-12-07")
+    assert data._LATEST_HOLD["A"]["2026-12-14"] == first[1]
+    assert publish(date(2026, 12, 16), "2026-12-15") == "2026-12-15" and data._LATEST_HOLD == {}
+    # A fallback to older data never brings an older forecast back.
+    data._LATEST_HOLD["A"] = {"2026-12-21": 5.0}
+    publish(date(2026, 12, 10), "2026-12-07")
+    assert data._LATEST_HOLD == {"A": {"2026-12-21": 5.0}} and data._LATEST_HOLD_THROUGH == "2026-12-15"
+
+
+def test_run_rate_ignores_the_running_week(monkeypatch):
+    monkeypatch.setattr(data.festival, "festival_factor", lambda d: (1.0, None))
+    days = [date(2026, 12, 10) - timedelta(days=i) for i in range(70)]
+    df = pd.DataFrame({"order_date": pd.to_datetime(days), "DESIGN_NO": "A",
+                       "qty": [1000 if d > date(2026, 12, 7) else 10 for d in days]})
+    weekly, _ = data._robust_runrate(df, pd.Timestamp(data._forecast_through(date(2026, 12, 10))), "DESIGN_NO")
+    assert weekly["A"] == pytest.approx(70.0)
+
+
+# --- the backtest follows the same report weeks (2026-12-11) ------------------ #
+
+def test_backtest_value_is_the_one_the_dashboard_shows(monkeypatch, tmp_path):
+    from types import SimpleNamespace as NS
+    import forecast_freeze as ff
+
+    class _Day(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 9)
+
+    snapshot, through = date(2026, 12, 8), date(2026, 12, 7)
+    monkeypatch.setattr(data, "date", _Day)
+    monkeypatch.setattr(ff, "_DB", tmp_path / "freeze.sqlite")
+    monkeypatch.setattr(data, "SNAPSHOT_DATE", snapshot)
+    monkeypatch.setattr(data, "_LATEST_HOLD", {})
+    monkeypatch.setattr(data.festival, "festival_factor", lambda d: (1.0 + d.day / 100, None))
+    monkeypatch.setattr(data.festival, "season_ramp", lambda a, b: 1.0 + (b - a).days / 1000)
+    row = NS(skuCode="A-M", designNo="A", subCategory="Kurta", category="Kurta", inventoryQty=0, wipQty=0,
+             launchDate="", daysSinceLaunch=-1)
+    model = [5000.0 + 100 * i for i in range(40)]
+    monkeypatch.setattr(data, "PLAN_ROWS", [row])
+    monkeypatch.setattr(data, "PLAN_BY_SKU", {"A-M": row})
+    monkeypatch.setattr(data, "_NAIVE_WEEK", {"A-M": 4000.0})
+    monkeypatch.setattr(data, "_FC_WEEKLY", {})
+    monkeypatch.setattr(data, "_FC_WEEKLY_DESIGN", {"A": {"weekly": model}})
+    monkeypatch.setattr(data, "DESIGN_MODEL_HIST", {})
+    monkeypatch.setattr(data, "_DAY_ACTUAL_GROSS", {})
+    monkeypatch.setattr(data, "_WEEK_ACTUAL_GROSS", {})
+    monkeypatch.setattr(data, "get_festival_outlook",
+                        lambda *a, **k: data.FestivalOutlook(upcomingFestival=None, upcomingSale=None))
+    cells = data._compute_weekly_grid("style", 13, 50).rows[0].cells
+    parts = data._report_week_parts(through, 12)
+    assert [p[0] for p in parts[:4]] == [date(2026, 12, 8), date(2026, 12, 16), date(2026, 12, 24), date(2027, 1, 1)]
+    for start, _end, week in parts:
+        assert cells[start.isoformat()].liveForecast == pytest.approx(
+            data._report_week_value(week, model, 4000.0), abs=2)   # the grid rounds each model week
+
+
+def test_backtest_scores_completed_report_weeks(monkeypatch, tmp_path):
+    import json
+    import lgbm_forecast
+    monkeypatch.setattr(data.festival, "festival_factor", lambda d: (1.0, None))
+    monkeypatch.setattr(data.festival, "season_ramp", lambda a, b: 1.0)
+    monkeypatch.setattr(data, "__file__", str(tmp_path / "data.py"))
+    monkeypatch.setattr(data, "_tier_accuracy_breakdown", lambda wd: {"weeks": sorted({w for _, w in wd})})
+    (tmp_path / ".cache").mkdir()
+    ver = lgbm_forecast._DESIGN_CACHE_VERSION
+    # A daily file inside a running week must not be scored as its own forecast.
+    for day in ("2026-10-31", "2026-11-05"):
+        (tmp_path / ".cache" / f"lgbm_design_forecasts_{ver}_{day}.json").write_text(
+            json.dumps({"A": {"weekly": [70.0] * 40}}))
+    days = pd.date_range("2026-08-01", "2026-12-10")
+    sales = pd.DataFrame({"order_date": days, "DESIGN_NO": "A", "qty": 10.0})   # 10 a day: a perfect forecast
+    pct, used, hist, tiers = data._backtest_design_model_accuracy(sales, pd.Timestamp("2026-12-10"))
+    # 1-7 Dec ended, but its sales have not matured (MATURATION_DAYS).
+    assert tiers["weeks"] == ["2026-11-01", "2026-11-08", "2026-11-16", "2026-11-24"]
+    assert (pct, used) == (100, 4)
+    assert data.DESIGN_HORIZON_DETAIL[1] == {"accuracy": 100.0, "bias": 0.0, "actualUnits": 300}
+    assert data.DESIGN_HORIZON_DETAIL[4]["actualUnits"] == 70 and 5 not in data.DESIGN_HORIZON_DETAIL
+    assert all(date.fromisoformat(m).weekday() == 0 and v == pytest.approx(70.0) for m, v in hist["A"].items())
+
+
+def test_backtest_without_saved_forecasts(monkeypatch, tmp_path):
+    monkeypatch.setattr(data, "__file__", str(tmp_path / "data.py"))
+    sales = pd.DataFrame({"order_date": pd.date_range("2026-11-01", "2026-12-10"), "DESIGN_NO": "A", "qty": 1.0})
+    assert data._backtest_design_model_accuracy(sales, pd.Timestamp("2026-12-10"))[:3] == (0, 0, {})

@@ -9,7 +9,7 @@ the Weekly Sales Report's own cached grid (data.get_weekly_grid), so every
 number is exactly what the dashboard shows:
 
 - latest: today's forecast for the running week and the upcoming weeks;
-  holds still until updated on request (the running week follows its sale).
+  made from completed report weeks only, it changes when a week completes.
 - frozen: each week's forecast as it was frozen (rolling 3 months, see
   forecast_freeze.py) and never changes after that; optionally also the
   completed weeks before the running one.
@@ -88,8 +88,8 @@ def forecast_table(
     rows.sort(key=lambda x: x.total, reverse=True)
 
     if kind == "latest":
-        about = ("The forecast for the running week and the upcoming weeks. Upcoming weeks hold still "
-                 "until the Latest forecast is updated on request; the running week follows its sale.")
+        about = ("The forecast for the running week and the upcoming weeks, made from completed report weeks "
+                 "only. It holds still until the next report week completes or an update is requested.")
     else:
         about = ("The frozen forecast: each week is frozen at its forecast on the day it first comes "
                  "within the next 3 months, and never changes after that.")

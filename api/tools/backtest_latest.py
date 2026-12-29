@@ -5,10 +5,10 @@ For each W1..W4 calendar week of the Weekly Sales grid (1-7, 8-15, 16-23,
 24-end), it rebuilds the Latest forecast as made the day before the week
 started: the sales history is cut at that day, the festival effects re-fitted,
 lgbm_forecast.compute_design() trained and the published value built
-(data._blend: model + run-rate x festival multiplier). Each Mon-Sun forecast
-week is spread evenly over its 7 days and re-summed per calendar week, as the
-grid does. Days in the cut-off day's own Mon-Sun week (not served by the
-model) take the first served week's value.
+(data._blend: model + run-rate x festival multiplier). The cut-off is always the
+last day of a completed report week, as for the served forecast since
+2026-12-11 (data._forecast_through()), and the value of the week is the one the
+grid shows for it (data._report_week_parts()).
 
 Scored against the real Gross units, per week:
   company   accuracy of the TOTAL row  = 1 - |Latest - actual| / actual
@@ -58,13 +58,8 @@ def run_week(df, gross, gross_daily, gross_weekly, first_sale, c_start, c_end) -
     g = gross[gross["order_date"] <= pd.Timestamp(last_date)]
     naive, _ = data._robust_runrate(g, pd.Timestamp(last_date), "DESIGN_NO")
 
-    served0 = data._forecast_week_start(last_date, 0)
+    parts = data._report_week_parts(cutoff, 1)[0][2]   # the model weeks in it, as served
     days = [c_start + timedelta(days=i) for i in range((c_end - c_start).days + 1)]
-    # Mon-Sun week -> number of this calendar week's days in it
-    parts: dict[date, int] = {}
-    for d in days:
-        mon = d - timedelta(days=d.weekday())
-        parts[mon] = parts.get(mon, 0) + 1
 
     rows = []
     for design, fc in forecasts.items():
@@ -73,10 +68,8 @@ def run_week(df, gross, gross_daily, gross_weekly, first_sale, c_start, c_end) -
             continue
         nw = float(naive.get(design, 0.0))
         pub = rr = ly = model = base = 0.0
-        for mon, n in parts.items():
-            k = max(0, (mon - served0).days // 7)
-            mult = data._forecast_mult(last_date, mon)   # festival x season build-up, as served
-            m = weekly[k] if k < len(weekly) else None
+        for k, n, mult in parts:
+            m = weekly[k] if 0 <= k < len(weekly) else None
             pub += data._blend(m, nw, mult) * n / 7
             rr += data._blend(None, nw, mult) * n / 7
             # Raw parts, so any blend weight / festival strength can be scored

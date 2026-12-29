@@ -19,9 +19,46 @@ export type AboutKey =
   | "products"
   | "styles"
   | "drivers"
-  | "trendStyles";
+  | "trendStyles"
+  | "trendColours";
 
 export const ABOUT: Record<AboutKey, AboutContent> = {
+  trendColours: {
+    title: "2027 colours: official forecasts",
+    sections: [
+      {
+        heading: "What it shows",
+        points: [
+          "The colours that official forecasters expect for 2027: WGSN × Coloro (global colour forecast), Pantone (Colour of the Year) and VisioNxt (NIFT, Ministry of Textiles: India trend forecast).",
+          "Only published, public forecasts are shown. VisioNxt has not made a 2027 India colour forecast public yet, so it shows as \"Not public yet\".",
+          "These are outside forecasts, not our sales data. They tell you where colour is heading; our own sales tell you what our buyers pick.",
+        ],
+      },
+      {
+        heading: "How to read it",
+        points: [
+          "1 · The sources: who published what and when, newest first, with a link to each.",
+          "2 · Colours by our season: each forecast placed on our seasons. Spring / Summer 2027 = our S2 (Feb–Apr) and S3 (May–Jul); Autumn / Winter 2027-28 = our S4 festive (Aug–Diwali) and S1 winter. Colours of the Year cover all of 2027.",
+          "3 · Our colours that match: our own colours in the same family as each 2027 colour, with how much they sell now and their trend status.",
+        ],
+      },
+      {
+        heading: "How \"Our fit\" is worked out",
+        points: [
+          "Each 2027 colour is matched to our colours of the same family by name. Example: Aqua Splash = Teal Blue, Rama, Firozi, Aqua Blue and similar. Our catalog has colour names only, no colour codes, so the match is by name.",
+          "Our fit = the share of all our pieces sold in the last 4 weeks that came from those colours. Strong for us = 5% or more, Some sales = 2–5%, Gap = under 2%.",
+          "Swatches are close screen matches. Use the official Coloro or Pantone code when briefing a dyer or supplier.",
+        ],
+      },
+      {
+        heading: "What to do",
+        points: [
+          "Strong for us: safe 2027 colours. Use them in new designs for the season they belong to.",
+          "Gap: we hardly sell this colour family. Try it on a few designs first, not a full range.",
+        ],
+      },
+    ],
+  },
   trendStyles: {
     title: "Styles in this trend",
     sections: [

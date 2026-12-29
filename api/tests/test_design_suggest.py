@@ -5,7 +5,7 @@ Run: python -m pytest api/tests/test_design_suggest.py -v
 from __future__ import annotations
 
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # the api/ modules
@@ -17,15 +17,83 @@ import design_suggest as ds
 
 def test_season_mapping_and_labels():
     assert ds.season_of(date(2026, 10, 8)) == ("S4", 2026)
-    assert ds.season_of(date(2026, 1, 15)) == ("S1", 2025)      # January belongs to the S1 that began in November
-    assert ds.season_of(date(2026, 11, 2)) == ("S1", 2026)
+    assert ds.season_of(date(2026, 1, 15)) == ("S1", 2025)      # January belongs to the S1 that began before it
     assert ds.season_of(date(2026, 3, 1)) == ("S2", 2026)
     assert ds.next_season("S4", 2026) == ("S1", 2026)
     assert ds.next_season("S1", 2025) == ("S2", 2026)
-    assert ds.season_bounds("S1", 2025) == (date(2025, 11, 1), date(2026, 1, 31))
-    assert ds.season_bounds("S4", 2026) == (date(2026, 8, 1), date(2026, 10, 31))
+    assert ds.previous_season("S2", 2026) == ("S1", 2025)
+    assert ds.previous_season("S1", 2026) == ("S4", 2026)
+    assert ds.previous_season("S3", 2026) == ("S2", 2026)
     assert ds.season_label("S1", 2025) == "S1 2025-26"
     assert ds.season_label("S3", 2026) == "S3 2026"
+
+
+def test_festive_season_ends_a_week_after_diwali():
+    # Diwali 20-23 Oct 2025 and 8-11 Nov 2026 (festival calendar CSV).
+    assert ds.season_bounds("S4", 2025) == (date(2025, 8, 1), date(2025, 10, 30))
+    assert ds.season_bounds("S1", 2025) == (date(2025, 10, 31), date(2026, 1, 31))
+    assert ds.season_bounds("S4", 2026) == (date(2026, 8, 1), date(2026, 11, 18))
+    assert ds.season_bounds("S1", 2026) == (date(2026, 11, 19), date(2027, 1, 31))
+    assert ds.season_of(date(2026, 11, 2)) == ("S4", 2026)       # before Diwali 2026: still the festive season
+    assert ds.season_of(date(2026, 11, 19)) == ("S1", 2026)
+    assert ds.season_of(date(2025, 10, 31)) == ("S1", 2025)
+    assert ds.season_dates_text("S4", 2026) == "1 Aug – 18 Nov"
+    assert ds.season_dates_text("S1", 2026) == "19 Nov – 31 Jan"
+    assert ds.season_dates_text("S2", 2027) == "Feb · Mar · Apr"
+    # Every day of a year is in exactly one season, and the bounds agree with season_of.
+    d = date(2026, 1, 1)
+    while d.year == 2026:
+        code, year = ds.season_of(d)
+        start, end = ds.season_bounds(code, year)
+        assert start <= d <= end, d
+        d += timedelta(days=1)
+
+
+def test_upcoming_season_is_ranked_on_current_sales_only():
+    assert abs(sum(ds.WEIGHTS_UPCOMING.values()) - 1) < 1e-9
+    assert not {"lift", "perStyle"} & set(ds.WEIGHTS_UPCOMING)
+
+
+def _off_season_sales():
+    # Velvet: 20% of sales in S1 2025-26, 2% in S2 2026 -> off-season for S2.
+    # Silk: 80% -> 98%, not blocked. Lace: tiny before -> never judged.
+    rows = []
+    for st, fab, s1, s2 in (("V1", "Velvet", 120, 10), ("V2", "Velvet", 130, 10), ("S1", "Silk", 500, 490),
+                            ("S2", "Silk", 500, 490), ("L1", "Lace", 5, 0)):
+        rows += [{"style": st, "date": pd.Timestamp("2025-12-10"), "qty": float(s1)},
+                 {"style": st, "date": pd.Timestamp("2026-03-10"), "qty": float(s2)}]
+    sales = pd.DataFrame(rows)
+    ds._add_seasons(sales)
+    styles = pd.DataFrame({"fabric": {"V1": "Velvet", "V2": "Velvet", "S1": "Silk", "S2": "Silk", "L1": "Lace"}})
+    for a in (*ds.RANKED, *ds.DIRECTION):
+        if a not in styles:
+            styles[a] = ""
+    return sales, styles
+
+
+def test_off_season_values_are_found_from_last_years_season_change():
+    sales, styles = _off_season_sales()
+    assert list(sales["season"]) == ["S1", "S2"] * 5 and list(sales["seasonYear"]) == [2025, 2026] * 5
+    off = ds._off_season(sales, styles, "S2", 2026)
+    assert set(off) == {"fabric"} and set(off["fabric"]) == {"Velvet"}
+    v = off["fabric"]["Velvet"]
+    assert v["from"] == "S1 2025-26" and v["to"] == "S2 2026" and v["ratio"] <= ds.OFF_SEASON_RATIO
+    assert ds._off_season(sales, styles, "S3", 2026) == {}     # no S3 sales: nothing to compare
+
+
+def test_off_season_values_are_never_suggested():
+    assert not ds._suggestable({"stage": "trending", "offSeason": {"ratio": 0.1}})
+    assert ds._suggestable({"stage": "trending", "offSeason": None})
+    joined = pd.DataFrame({"units": [100.0, 120.0, 90.0, 80.0], "colour": ["Red", "Red", "Blue", "Blue"],
+                           "subCategory": "Kurta"}, index=["A", "B", "C", "D"])
+    trend = {s: (50.0, 40.0, 50.0, 40.0, 0.0) for s in joined.index}
+    rows = ds._rank_attribute("colour", joined, joined, joined["units"].sum(), joined["units"].sum(), 97.5, {},
+                              trend=trend, weights=ds.WEIGHTS_UPCOMING,
+                              off_season={"Red": {"ratio": 0.1, "shareBefore": 20.0, "shareIn": 2.0,
+                                                  "from": "S1 2025-26", "to": "S2 2026"}})
+    by = {r["value"]: r for r in rows}
+    assert not ds._suggestable(by["Red"]) and ds._suggestable(by["Blue"])
+    assert "off-season" in by["Red"]["reasons"]
 
 
 def test_neck_names_are_unified():
@@ -457,3 +525,65 @@ def test_running_week_rest_follows_this_weeks_pace(monkeypatch):
     assert abs(info["pace"]["Kurta"] - round(expected_pace, 2)) < 1e-9
     assert abs(sum(proj["A1"].values()) - 80 * 6 / 8 * expected_pace) < 1e-6
     assert info["frozenStyles"] == 1 and info["forecastDays"] == 6
+
+
+def test_launch_performance_counts_only_new_designs_first_weeks():
+    d0 = pd.Timestamp("2025-03-18")
+    rows = [{"style": "OLD", "date": d0, "qty": 50.0},                                  # existing catalogue
+            {"style": "NEW", "date": d0 + pd.Timedelta(days=60), "qty": 10.0},
+            {"style": "NEW", "date": d0 + pd.Timedelta(days=60 + 7 * ds.LAUNCH_WEEKS - 1), "qty": 5.0},
+            {"style": "NEW", "date": d0 + pd.Timedelta(days=60 + 7 * ds.LAUNCH_WEEKS), "qty": 99.0},  # after its weeks
+            {"style": "TOO_NEW", "date": d0 + pd.Timedelta(days=150), "qty": 7.0}]           # weeks not complete
+    sales = pd.DataFrame(rows)
+    perf = ds._launch_performance(sales, date(2025, 9, 1))
+    assert perf == {"NEW": 15.0}
+
+
+def test_launch_history_lifts_a_value_in_the_new_design_ranking():
+    # Red and Blue sell the same now; new Red designs sold far more in their first weeks.
+    joined = pd.DataFrame({"units": [100.0] * 6, "colour": ["Red"] * 3 + ["Blue"] * 3, "subCategory": "Kurta"},
+                          index=list("ABCDEF"))
+    trend = {s: (50.0, 50.0, 50.0, 50.0, 0.0) for s in joined.index}
+    launch = {"A": 400.0, "B": 300.0, "D": 20.0, "E": 30.0}
+    rows = ds._rank_attribute("colour", joined, joined, 600.0, 600.0, 100.0, {}, trend=trend,
+                              weights=ds.WEIGHTS_UPCOMING, launch=launch)
+    by = {r["value"]: r for r in rows}
+    assert by["Red"]["launches"] == 2 and by["Red"]["launchPerDesign"] > by["Blue"]["launchPerDesign"]
+    assert by["Red"]["score"] > by["Blue"]["score"]
+    assert "first 8 weeks" in by["Red"]["reasons"]
+    # The running season does not use it.
+    plain = ds._rank_attribute("colour", joined, joined, 600.0, 600.0, 100.0, {}, trend=trend, weights=ds.WEIGHTS)
+    assert {r["value"]: r["score"] for r in plain}["Red"] == {r["value"]: r["score"] for r in plain}["Blue"]
+
+
+def test_brief_card_falls_back_to_values_the_product_has_used():
+    joined_all = pd.DataFrame({"units": [10.0, 10.0], "subCategory": "Gown", "category": "Ethnic",
+                               "colour": ["Red", "Teal"], "fabric": ["Silk", "Silk"],
+                               "embroidery": "", "neck": "", "sleeve": "", "topType": ""}, index=["G1", "G2"])
+    row = lambda v: {"value": v, "stage": "steady", "trend": 0.0, "activeStyles": 5}
+    block = {"role": "upcoming", "newDesign": {}, "opportunities": [],
+             "rankings": {"subCategory": [{**row("Gown"), "score": 60, "nowShare": 1.0, "nowUnits": 10,
+                                           "lastSeason": False, "lift": 1.0}],
+                          "colour": [row("Blue"), row("Red")], "fabric": [row("Velvet"), row("Silk")]}}
+    sc_rank = {"Gown": {"rankings": {"colour": [], "fabric": []}, "stage": "steady"}}
+    card = ds._products(block, sc_rank, None, "S2", joined_all, {}, 10.0)[0]
+    assert [u["value"] for u in card["use"]["colour"]] == ["Red"] and card["use"]["colour"][0]["fromAll"]
+    assert [u["value"] for u in card["use"]["fabric"]] == ["Silk"]
+    # Not in the running season.
+    del block["newDesign"]
+    assert ds._products(block, sc_rank, None, "S1", joined_all, {}, 10.0)[0]["use"]["colour"] == []
+
+
+def test_brief_card_mixes_use_the_fallback_values():
+    # Regression (2026-12-28): borrowed colours / fabrics left the mix candidates empty and the build failed.
+    joined_all = pd.DataFrame({"units": [10.0, 10.0], "subCategory": "Gown", "category": "Ethnic",
+                               "colour": ["Maroon", "Blue"], "fabric": ["Silk", "Silk"],
+                               "embroidery": "", "neck": "", "sleeve": "", "topType": ""}, index=["G1", "G2"])
+    row = lambda v: {"value": v, "stage": "steady", "trend": 0.0, "activeStyles": 5}
+    block = {"role": "upcoming", "newDesign": {}, "opportunities": [],
+             "rankings": {"subCategory": [{**row("Gown"), "score": 60, "nowShare": 1.0, "nowUnits": 10,
+                                           "lastSeason": False, "lift": 1.0}],
+                          "colour": [row("Maroon"), row("Blue")], "fabric": [row("Silk")]}}
+    sc_rank = {"Gown": {"rankings": {"colour": [], "fabric": []}, "stage": "steady"}}
+    card = ds._products(block, sc_rank, {"model": _FakeModel(), "cap": 1000.0}, "S2", joined_all, {}, 10.0)[0]
+    assert [m["colour"] for m in card["mixes"]] == ["Maroon", "Blue"]

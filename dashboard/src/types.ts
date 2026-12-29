@@ -359,8 +359,9 @@ export interface DesignProductCard {
   lift: number; // share in this season last year vs its usual
   trend: number | null;
   use: {
-    colour: { value: string; stage: DesignStage | "none" | null; trend: number | null }[];
-    fabric: { value: string; stage: DesignStage | "none" | null; trend: number | null }[];
+    // fromAll: the product had too few designs selling to rank it, so the value comes from all products.
+    colour: { value: string; stage: DesignStage | "none" | null; trend: number | null; fromAll?: boolean }[];
+    fabric: { value: string; stage: DesignStage | "none" | null; trend: number | null; fromAll?: boolean }[];
     details: Partial<Record<"embroidery" | "neck" | "sleeve" | "topType", string>>;
   };
   mixes: { colour: string; fabric: string; tried: boolean; level: DesignLevel; vsAveragePct: number }[];
@@ -482,6 +483,14 @@ export interface DesignSeason {
   opportunities: DesignOpportunity[];
   products?: DesignProductCard[];
   overview?: { focus: string[]; colours: string[]; fabrics: string[] };
+  // Upcoming season: values last year's season change says are off-season (not suggested).
+  offSeason?: { attribute: string; value: string; ratio: number; from: string; to: string; shareBefore: number; shareIn: number }[];
+  // Upcoming season: the new-design brief - how much each feature told new designs apart (backtest).
+  newDesign?: {
+    launchWeeks: number;
+    launches: number;
+    featureGuide: { attribute: string; strength: "strong" | "some" | "weak"; corr: number }[];
+  };
   drivers: DesignDriver[];
   recommendedStyles?: DesignRecommendedStyle[];
   // The report weeks behind expectedSale; normally 9 fixed calendar report weeks.

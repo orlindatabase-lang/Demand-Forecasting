@@ -285,6 +285,34 @@ function ProductCard({ card, rank, reference, seasonLabel }: { card: DesignProdu
   );
 }
 
+const FEATURE_NAME: Record<string, string> = {
+  subCategory: "Sub category", fabric: "Fabric", embroidery: "Embroidery", sleeve: "Sleeve",
+  topType: "Top type", colour: "Colour", neck: "Neck",
+};
+
+/** Upcoming season: what matters when creating a new design, and what to avoid. */
+function NewDesignGuide({ season }: { season: DesignSeason }) {
+  const nd = season.newDesign!;
+  const by = (s: string) => nd.featureGuide.filter((f) => f.strength === s).map((f) => FEATURE_NAME[f.attribute] ?? f.attribute);
+  const avoid = (season.offSeason ?? []).map((o) => o.value);
+  return (
+    <Box sx={{ mt: 1.25, pt: 1.25, borderTop: 1, borderColor: "divider" }}>
+      <Typography variant="body2" sx={{ fontWeight: 700, mb: 0.25 }}>Creating a new design for {season.label}</Typography>
+      <Typography variant="body2">
+        <Box component="span" sx={{ color: MUTED }}>Matters most: </Box><b>{by("strong").join(", ")}</b>
+        <Box component="span" sx={{ color: MUTED }}>, then </Box><b>{by("some").join(", ")}</b>
+        <Box component="span" sx={{ color: MUTED }}>. {by("weak").join(", ")} barely changed how new designs sold — choose them freely.</Box>
+      </Typography>
+      {avoid.length > 0 && (
+        <Typography variant="body2"><Box component="span" sx={{ color: MUTED }}>Avoid (off-season last year): </Box><b>{avoid.join(", ")}</b></Typography>
+      )}
+      <Typography variant="caption" sx={{ color: MUTED, display: "block", mt: 0.25 }}>
+        Ranked on what sells now and on how {nd.launches.toLocaleString()} past new designs sold in their first {nd.launchWeeks} weeks.
+      </Typography>
+    </Box>
+  );
+}
+
 /** Suggestion tab: the top line + one card per product, all from one ranking. */
 export default function ProductCards({ season }: { season: DesignSeason }) {
   const [all, setAll] = useState(false);
@@ -305,6 +333,7 @@ export default function ProductCards({ season }: { season: DesignSeason }) {
           {o?.colours?.length ? <Typography variant="body2"><Box component="span" sx={{ color: MUTED }}>Top colours: </Box><b>{o.colours.join(", ")}</b></Typography> : null}
           {o?.fabrics?.length ? <Typography variant="body2"><Box component="span" sx={{ color: MUTED }}>Top fabrics: </Box><b>{o.fabrics.join(", ")}</b></Typography> : null}
         </Box>
+        {season.newDesign && <NewDesignGuide season={season} />}
       </Paper>
       {cards.length === 0 && <Paper variant="outlined" sx={{ p: 3, color: MUTED }}>No product is trending or in trend for this season yet.</Paper>}
       {shown.length > 0 && (
@@ -367,7 +396,9 @@ export default function ProductCards({ season }: { season: DesignSeason }) {
                           <Typography variant="body2" sx={{ fontWeight: 800 }}>{card.subCategory}</Typography>
                         </TableCell>
                         <TableCell sx={{ minWidth: 175 }}>
-                          {facts.map((fact) => <Typography key={fact} variant="caption" sx={{ display: "block", color: MUTED, lineHeight: 1.5 }}>{fact}</Typography>)}
+                          <Box component="ul" sx={{ m: 0, pl: 2 }}>
+                            {facts.map((fact) => <Typography component="li" key={fact} variant="caption" sx={{ display: "list-item", color: MUTED, lineHeight: 1.5 }}>{fact}</Typography>)}
+                          </Box>
                         </TableCell>
                         <TableCell><TrendBadge value={card.trend} stage={card.stage} /></TableCell>
                         <TableCell><Level level={card.level} /></TableCell>
@@ -389,6 +420,11 @@ export default function ProductCards({ season }: { season: DesignSeason }) {
                             </Stack>
                           )}
                           {details.length > 0 && <Typography variant="caption" sx={{ color: MUTED, display: "block", mt: 0.25 }}>Details: <Box component="span" sx={{ color: "text.primary", fontWeight: 600 }}>{details.join(" · ")}</Box></Typography>}
+                          {[...card.use.colour, ...card.use.fabric].some((item) => item.fromAll) && (
+                            <Typography variant="caption" sx={{ color: MUTED, display: "block", mt: 0.25, fontStyle: "italic" }}>
+                              {[card.use.colour.some((i) => i.fromAll) && "colours", card.use.fabric.some((i) => i.fromAll) && "fabrics"].filter(Boolean).join(" and ")} from all products — too few {card.subCategory} designs selling to rank them
+                            </Typography>
+                          )}
                           {card.use.colour.length === 0 && card.use.fabric.length === 0 && <Typography variant="caption" sx={{ color: MUTED }}>Too little data to recommend features.</Typography>}
                         </TableCell>
                         <TableCell sx={{ minWidth: 145 }}>

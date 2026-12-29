@@ -27,3 +27,5 @@ google-cloud-storage>=2.0
 # model on style x season rows. Optional - the add-on falls back to rankings
 # only if it is missing.
 catboost>=1.2
+# Data chatbot (api/chat.py): calls the Google Gemini REST API. Key in api/.env.
+httpx>=0.27

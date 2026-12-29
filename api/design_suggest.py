@@ -3,6 +3,8 @@ Season-wise design suggestions (2026-10-08, user-requested).
 
 Seasons:  S1 Nov-Jan (Winter + Wedding) · S2 Feb-Apr (Wedding + Pre-Summer + Eid)
           S3 May-Jul (Summer + Spring)  · S4 Aug-Oct (Festival + Wedding)
+          S4 ends a week after Diwali and S1 starts the next day (2026-12-28,
+          see _s4_end), so the festive peak is in S4 every year.
 
 For the RUNNING and the UPCOMING season this answers: which Category, Sub
 Category, Colour and Fabric (plus Embroidery, Neck, Sleeve, Top type) to
@@ -124,15 +126,55 @@ SPIKE_MIN_GAIN = 0.1          # ... and up by >= this many share points (~80 pie
 OUT_OF_PEAK = 0.5             # "out of trend": current share <= this x its own peak share in those months
 # Score weights (percentile ranks), 2026-10-09: the RUNNING season is ranked
 # mainly on what sells now (last-4-weeks units per selling style, its 4-week
-# share trend and share of current sales); the UPCOMING season blends that
-# with last year's same season (units per style, season lift), which says more
-# about a season that has not started yet. "stage" = the value's trend stage
-# (trending > in trend > fading > out of trend, see _lifecycle) - it adds the
-# 6-month view (how far below its best) to the 4-week trend.
+# share trend and share of current sales), with last year's season as
+# support. "stage" = the value's trend stage (trending > in trend > fading >
+# out of trend, see _lifecycle) - it adds the 6-month view (how far below its
+# best) to the 4-week trend.
 WEIGHTS = {"nowPerStyle": 0.30, "trend": 0.20, "nowShare": 0.10, "lift": 0.15, "perStyle": 0.05, "momentum": 0.10,
            "stage": 0.10}
-WEIGHTS_UPCOMING = {"perStyle": 0.25, "lift": 0.20, "nowPerStyle": 0.20, "trend": 0.10, "nowShare": 0.05, "momentum": 0.10,
-                    "stage": 0.10}
+# The UPCOMING season is ranked on current sales only (2026-12-28, user-
+# requested after the design diagnosis): on three past seasons (S3, S4, S1
+# 2026) the last 8 weeks' mix predicted the coming season's sales mix of every
+# feature 2-3x better than last year's same season (e.g. colour 14% vs 42% of
+# sales on the wrong value, fabric 8% vs 20%), and last year's season-to-season
+# changes did not repeat (rank correlation ~0) - with one year of history they
+# mostly show what was made then, not the season. Last year's season only
+# blocks clear off-season picks (OFF_SEASON_*, _off_season).
+WEIGHTS_UPCOMING = {"nowPerStyle": 0.35, "launch": 0.35, "trend": 0.10, "nowShare": 0.10, "stage": 0.10}
+# New-design brief (2026-12-28, user-requested: "use the Design analysis data
+# and historical design sales data for the upcoming design suggestion - which
+# features to consider for creating a new design"): the upcoming season also
+# scores each value by how NEW designs carrying it sold in their first
+# LAUNCH_WEEKS weeks ("launch" above). Backtest on 936 launches, 6 seasons
+# (S3 2025 - S4 2026), each scored the day before its season: the even blend
+# of current sales per design and that launch history was the steadiest guide;
+# a design scored in the top 20% then sold 1.2-1.7x an average new design in
+# 5 of 6 seasons (bottom 20%: 0.45-1.0x) and caught 30-58% of the season's
+# top sellers (random 20%; the CatBoost model 0-23% on new designs). A design
+# counts as a launch from LAUNCH_SKIP_DAYS after the history starts (earlier
+# "first sales" are the existing catalogue).
+LAUNCH_WEEKS = 8
+LAUNCH_SKIP_DAYS = 42
+# How much each feature told a new design's first 8 weeks apart in that
+# backtest (rank correlation, business-wide, of the blended score with the
+# design's sales) - shown on the page so the brief says what matters.
+FEATURE_GUIDE = (
+    ("fabric", "strong", 0.26), ("subCategory", "strong", 0.19), ("embroidery", "some", 0.14),
+    ("sleeve", "some", 0.13), ("topType", "weak", 0.07), ("colour", "weak", 0.04), ("neck", "weak", 0.02),
+)
+# Without current sales (no trend data) the upcoming season falls back to last
+# year's season, as before.
+WEIGHTS_UPCOMING_NO_CURRENT = {"perStyle": 0.25, "lift": 0.20, "momentum": 0.10}
+# Off-season block for the UPCOMING season: a value is not suggested when last
+# year its share of sales fell to OFF_SEASON_RATIO or less going from the
+# season before into this season (Velvet: 0.15x, from S1 2025-26 to S2 2026) -
+# only for values that really sold in that season before (OFF_SEASON_MIN_UNITS
+# from MIN_STYLES+ styles), so noise does not block. 0.2 from the past seasons
+# S3 / S4 / S1 2026: 7 of 9 blocks fell again (the 2 misses were 0.04% and
+# 0.37% of sales); 0.33 was right 12 of 18 and wrongly blocked Rust (2.7% ->
+# 4.1% of sales), Green and Print.
+OFF_SEASON_RATIO = 0.2
+OFF_SEASON_MIN_UNITS = 200
 STAGE_SCORE = {"trending": 1.0, "steady": 2 / 3, "fading": 1 / 3, "out": 0.0}
 # Suggestions (2026-10-10, user-requested): only values that are Trending or
 # In trend are suggested - cards, combinations, design direction, Design more.
@@ -144,7 +186,10 @@ GOOD_STAGES = ("trending", "steady")
 def _suggestable(row: dict) -> bool:
     """Trending or in trend. ``stage`` None = no trend stage for this attribute
     (neck, sleeve, ...) - allowed; "none" = a stage-tracked value that sold
-    too little in the last 6 months to have one - not suggested."""
+    too little in the last 6 months to have one - not suggested. Off-season
+    for the upcoming season (``offSeason`` set, see _off_season) - not suggested."""
+    if row.get("offSeason") is not None:
+        return False
     stage = row.get("stage")
     return stage is None or stage in GOOD_STAGES
 
@@ -154,7 +199,9 @@ def rules() -> dict:
             "onSaleMinUnits": ON_SALE_MIN_UNITS, "minStyles": MIN_STYLES, "gapRatio": GAP_RATIO,
             "saturatedRatio": SATURATED_RATIO, "saturatedMinStyles": SATURATED_MIN_STYLES,
             "lifeBlocks": LIFE_BLOCKS, "outOfPeak": OUT_OF_PEAK,
-            "spikeBaseWeeks": SPIKE_BASE_CHUNKS, "spikeRatio": SPIKE_RATIO, "spikeMinGain": SPIKE_MIN_GAIN}
+            "spikeBaseWeeks": SPIKE_BASE_CHUNKS, "spikeRatio": SPIKE_RATIO, "spikeMinGain": SPIKE_MIN_GAIN,
+            "offSeasonRatio": OFF_SEASON_RATIO, "offSeasonMinUnits": OFF_SEASON_MIN_UNITS,
+            "diwaliTailDays": DIWALI_TAIL_DAYS}
 
 
 def _direction(value) -> int:
@@ -177,17 +224,60 @@ _LAST_ROWS: dict = {}   # training rows of the last build, handed to the backgro
 # --------------------------------------------------------------------------- #
 # Seasons
 # --------------------------------------------------------------------------- #
+# Diwali-aligned festive season (2026-12-28, user-requested after the design
+# diagnosis): S4 (Festival) runs from 1 Aug to DIWALI_TAIL_DAYS after the
+# listed Diwali end, and S1 starts the day after - instead of a fixed 31 Oct /
+# 1 Nov cut. Diwali moved from 20-23 Oct 2025 to 8-11 Nov 2026, so with month
+# cuts "the same season last year" compared a festive period with a
+# non-festive one (the forecast already aligns its season curve to Diwali,
+# festival.py). Years without a Diwali in the calendar keep 31 Oct.
+DIWALI_TAIL_DAYS = 7
+_S4_END: dict[int, date] = {}
+
+
+def _s4_end(year: int) -> date:
+    """Last day of S4 (Festival) in ``year``: a week after Diwali ends."""
+    if year not in _S4_END:
+        end = date(year, 10, 31)
+        try:
+            import festival_calendar
+            ends = [e for n, s, e, _c in festival_calendar.all_events() if n == "Diwali (Festival)" and s.year == year]
+            if ends:
+                end = max(ends) + timedelta(days=DIWALI_TAIL_DAYS)
+        except Exception as exc:  # noqa: BLE001 - calendar unreadable: keep the month cut
+            print(f"[design_suggest] festival calendar unavailable ({exc!r}) - S4 ends 31 Oct", file=sys.stderr)
+        _S4_END[year] = end
+    return _S4_END[year]
+
+
 def season_of(d: date) -> tuple[str, int]:
     """(season code, season year). S1 spans two calendar years and is
-    labelled by its November year (Jan 2026 -> ("S1", 2025))."""
-    s = _SEASON_OF_MONTH[d.month]
-    return s, (d.year - 1 if (s == "S1" and d.month == 1) else d.year)
+    labelled by the year it starts in (Jan 2026 -> ("S1", 2025)). S4 ends a
+    week after Diwali (see _s4_end), so late Oct / Nov may be S4 or S1."""
+    if d.month == 1:
+        return "S1", d.year - 1
+    if d.month >= 8:
+        return ("S4", d.year) if d <= _s4_end(d.year) else ("S1", d.year)
+    return _SEASON_OF_MONTH[d.month], d.year
 
 
 def season_bounds(code: str, year: int) -> tuple[date, date]:
-    first = {"S1": date(year, 11, 1), "S2": date(year, 2, 1), "S3": date(year, 5, 1), "S4": date(year, 8, 1)}[code]
-    nxt = {"S1": date(year + 1, 2, 1), "S2": date(year, 5, 1), "S3": date(year, 8, 1), "S4": date(year, 11, 1)}[code]
+    if code == "S4":
+        return date(year, 8, 1), _s4_end(year)
+    if code == "S1":
+        return _s4_end(year) + timedelta(days=1), date(year + 1, 1, 31)
+    first = {"S2": date(year, 2, 1), "S3": date(year, 5, 1)}[code]
+    nxt = {"S2": date(year, 5, 1), "S3": date(year, 8, 1)}[code]
     return first, nxt - timedelta(days=1)
+
+
+def season_dates_text(code: str, year: int) -> str:
+    """The season's dates for the page: "1 Aug – 18 Nov" (S4, S1 move with
+    Diwali), "Feb · Mar · Apr" (S2, S3)."""
+    if code not in ("S1", "S4"):
+        return SEASONS[code]["label"]
+    start, end = season_bounds(code, year)
+    return f"{start.day} {start:%b} – {end.day} {end:%b}"
 
 
 def season_label(code: str, year: int) -> str:
@@ -201,6 +291,41 @@ def next_season(code: str, year: int) -> tuple[str, int]:
     if code == "S1":
         return "S2", year + 1
     return _ORDER[i + 1], year
+
+
+def previous_season(code: str, year: int) -> tuple[str, int]:
+    if code == "S1":
+        return "S4", year
+    if code == "S2":
+        return "S1", year - 1
+    return _ORDER[_ORDER.index(code) - 1], year
+
+
+def _add_seasons(sales) -> None:
+    """``season`` / ``seasonYear`` columns from ``date`` (season_of per day)."""
+    days = sales["date"].dt.date
+    of = {d: season_of(d) for d in days.unique()}
+    sales["season"] = days.map(lambda d: of[d][0])
+    sales["seasonYear"] = days.map(lambda d: of[d][1]).astype("int64")
+
+
+def _launch_performance(sales, snap: date) -> dict[str, float]:
+    """{style: units in its first LAUNCH_WEEKS weeks} for every new design
+    whose first LAUNCH_WEEKS weeks are complete by ``snap`` - first sale at
+    least LAUNCH_SKIP_DAYS after the history starts (see FEATURE_GUIDE)."""
+    import pandas as pd
+    if sales.empty:
+        return {}
+    first = sales.groupby("style")["date"].min()
+    span = pd.Timedelta(weeks=LAUNCH_WEEKS)
+    ok = first[(first >= sales["date"].min() + pd.Timedelta(days=LAUNCH_SKIP_DAYS))
+               & (first + span <= pd.Timestamp(snap) + pd.Timedelta(days=1))]
+    if ok.empty:
+        return {}
+    x = sales[sales["style"].isin(ok.index)]
+    x = x[x["date"] < x["style"].map(ok) + span]
+    units = x.groupby("style")["qty"].sum()
+    return {st: float(units.get(st, 0.0)) for st in ok.index}
 
 
 # --------------------------------------------------------------------------- #
@@ -272,8 +397,13 @@ def get_design_suggestions(wait: bool = False) -> dict:
     return {"available": False, "building": True, "seasons": []}
 
 
+# Bump when the method changes, so a result saved by older code is rebuilt.
+_METHOD_VERSION = "2026-12-28 upcoming new-design brief (current + launch history), off-season block, Diwali-aligned S4/S1"
+
+
 def _result_stamp(data) -> dict:
-    return {"snapshot": data.SNAPSHOT_DATE.isoformat(), "forecastSnapshot": data.FORECAST_SNAPSHOT or ""}
+    return {"snapshot": data.SNAPSHOT_DATE.isoformat(), "forecastSnapshot": data.FORECAST_SNAPSHOT or "",
+            "method": _METHOD_VERSION}
 
 
 def _load_result(data) -> dict | None:
@@ -282,7 +412,8 @@ def _load_result(data) -> dict | None:
         saved = json.loads(_RESULT_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if {k: saved.get(k) for k in ("snapshot", "forecastSnapshot")} != _result_stamp(data):
+    stamp = _result_stamp(data)
+    if {k: saved.get(k) for k in stamp} != stamp:
         return None
     return saved.get("value")
 
@@ -346,9 +477,7 @@ def _build(data) -> dict:
     })
     sales = sales[sales["date"] <= pd.Timestamp(snap)]
     sales["ord"] = _add_chunk_ord(sales)
-    months = sales["date"].dt.month
-    sales["season"] = months.map(_SEASON_OF_MONTH)
-    sales["seasonYear"] = np.where((sales["season"] == "S1") & (months == 1), sales["date"].dt.year - 1, sales["date"].dt.year)
+    _add_seasons(sales)
     tier_of: dict[str, str] = {}
     if TIERS or TRAIN_TIERS:
         import catalog_style
@@ -395,10 +524,12 @@ def _build(data) -> dict:
     if model:
         _LAST_ROWS.update(rows=model["rows"], needsTuning=model["needsTuning"])
 
+    launch = _launch_performance(sales, snap)   # new designs' first weeks - the upcoming new-design brief
     seasons = []
     for role, code, year in (("running", run_code, run_year), ("upcoming", up_code, up_year)):
         seasons.append(_season_block(role, code, year, sales, styles, price, snap, model, trend, lifecycle, spikes, mom,
-                                     style_expected, expected_window, style_weekly))
+                                     style_expected, expected_window, style_weekly,
+                                     launch=launch if role == "upcoming" else None))
     return {
         "available": True,
         "dataThrough": snap.isoformat(),
@@ -515,8 +646,51 @@ def _reference_occurrence(code: str, year: int, sales, snap: date) -> tuple[int 
     return None, ""
 
 
+def _off_season(sales, styles, code: str, ref_year: int) -> dict[str, dict[str, dict]]:
+    """{attr: {value: {"ratio", "from", "to", "shareBefore", "shareIn"}}} -
+    values whose share of sales fell to OFF_SEASON_RATIO or less from the
+    season before ``code`` into ``code`` in its reference occurrence (last
+    year), among values that sold OFF_SEASON_MIN_UNITS from MIN_STYLES+
+    styles in that season before. Shares are within the attribute's filled
+    values. {} if the season before has no sales in the history."""
+    prev_code, prev_year = previous_season(code, ref_year)
+    before = sales[(sales["season"] == prev_code) & (sales["seasonYear"] == prev_year)]
+    during = sales[(sales["season"] == code) & (sales["seasonYear"] == ref_year)]
+    if before.empty or during.empty:
+        return {}
+    out: dict[str, dict[str, dict]] = {}
+    for attr in (*RANKED, *DIRECTION[2:]):
+        if attr not in styles.columns:
+            continue
+        value_of = styles[attr]
+        b = before.assign(value=before["style"].map(value_of)).dropna(subset=["value"])
+        d = during.assign(value=during["style"].map(value_of)).dropna(subset=["value"])
+        b, d = b[b["value"] != ""], d[d["value"] != ""]
+        tb, td = float(b["qty"].sum()), float(d["qty"].sum())
+        if tb <= 0 or td <= 0:
+            continue
+        units_b = b.groupby("value")["qty"].sum()
+        styles_b = b[b["qty"] > 0].groupby("value")["style"].nunique()
+        units_d = d.groupby("value")["qty"].sum()
+        for value, u in units_b.items():
+            if u < OFF_SEASON_MIN_UNITS or int(styles_b.get(value, 0)) < MIN_STYLES:
+                continue
+            share_b, share_d = float(u) / tb, float(units_d.get(value, 0.0)) / td
+            ratio = share_d / share_b
+            if ratio <= OFF_SEASON_RATIO:
+                out.setdefault(attr, {})[str(value)] = {
+                    "ratio": round(ratio, 2), "from": season_label(prev_code, prev_year),
+                    "to": season_label(code, ref_year),
+                    "shareBefore": round(share_b * 100, 2), "shareIn": round(share_d * 100, 2)}
+    return out
+
+
 def _season_block(role, code, year, sales, styles, price, snap, model, trend=None, lifecycle=None, spikes=None,
-                  mom=None, style_expected=None, expected_window=None, style_weekly=None) -> dict:  # spikes: kept for callers; shown in Trend status
+                  mom=None, style_expected=None, expected_window=None, style_weekly=None,
+                  launch=None) -> dict:  # spikes: kept for callers; shown in Trend status
+    """One season's suggestions. ``launch`` ({style: first-weeks units},
+    _launch_performance) - given for the upcoming season: its rankings and
+    cards become a new-design brief (WEIGHTS_UPCOMING "launch", FEATURE_GUIDE)."""
     import pandas as pd
 
     start, end = season_bounds(code, year)
@@ -525,7 +699,7 @@ def _season_block(role, code, year, sales, styles, price, snap, model, trend=Non
         "role": role,
         "season": code,
         "label": season_label(code, year),
-        "months": SEASONS[code]["label"],
+        "months": season_dates_text(code, year),
         "occasion": SEASONS[code]["occasion"],
         "start": start.isoformat(),
         "end": end.isoformat(),
@@ -555,13 +729,23 @@ def _season_block(role, code, year, sales, styles, price, snap, model, trend=Non
 
     weights = WEIGHTS_UPCOMING if role == "upcoming" else WEIGHTS
     stages = _stage_maps(lifecycle)
+    # Upcoming season only: values last year's season change says are off-season.
+    off = _off_season(sales, styles, code, ref_year) if role == "upcoming" else {}
+    block["offSeason"] = [{"attribute": a, "value": v, **info} for a, by in off.items() for v, info in by.items()]
+    if launch is not None:
+        block["newDesign"] = {
+            "launchWeeks": LAUNCH_WEEKS,
+            "launches": sum(1 for st in launch if st in joined_all.index),
+            "featureGuide": [{"attribute": a, "strength": s, "corr": c} for a, s, c in FEATURE_GUIDE],
+        }
     ranked_all = {}
     for attr in (*RANKED, *DIRECTION[2:]):
         ranked_all[attr] = _rank_attribute(attr, joined, joined_all, season_total, all_total, mu, mom,
-                                           trend=trend, weights=weights, stage_of=stages.get(attr))
+                                           trend=trend, weights=weights, stage_of=stages.get(attr),
+                                           off_season=off.get(attr), launch=launch)
         block["rankings"][attr] = [r for r in ranked_all[attr] if _suggestable(r)]
     # The same scoring inside every sub category - the base of every product card.
-    sc_rank = _subcategory_rankings(joined, joined_all, mom, trend, weights, stages)
+    sc_rank = _subcategory_rankings(joined, joined_all, mom, trend, weights, stages, off, launch)
     block["opportunities"] = _opportunities(joined, mu, mom, trend=trend, joined_all=joined_all,
                                             weights=weights, role=role, sc_rank=sc_rank)
     if model:
@@ -805,7 +989,7 @@ def _pct_rank(values: list[float]) -> list[float]:
 
 
 def _rank_attribute(attr, joined, joined_all, season_total, all_total, mu, mom, trend=None, weights=None,
-                    scope=None, stage_of=None) -> list[dict]:
+                    scope=None, stage_of=None, off_season=None, launch=None) -> list[dict]:
     """Rank one attribute's values for a season.
 
     With current sales (``trend``, 2026-10-09, user-requested: "the design
@@ -817,10 +1001,22 @@ def _rank_attribute(attr, joined, joined_all, season_total, all_total, mu, mom, 
     now (2+ styles selling, ON_SALE_MIN_UNITS) are ranked, including ones that
     did not exist last season. Without ``trend`` it falls back to last
     season's evidence only. ``stage_of`` ({value: trend stage}, _lifecycle)
-    adds the trend stage as a signal; values without one score neutral."""
+    adds the trend stage as a signal; values without one score neutral.
+    ``off_season`` ({value: info}, _off_season) marks values the upcoming
+    season must not suggest (row "offSeason"); they are still ranked.
+    ``launch`` ({style: first-weeks units}, _launch_performance): each value's
+    new designs (within ``joined_all``) - their average first-LAUNCH_WEEKS
+    units, shrunk toward the average new design like perStyle ("launch"
+    weight; neutral with fewer than MIN_STYLES launches)."""
     weights = weights or WEIGHTS
     trend = trend or {}
     current = bool(trend)
+    off_season = off_season or {}
+    launch = launch or {}
+    launched = [launch[s] for s in joined_all.index if s in launch]
+    mu_launch = sum(launched) / len(launched) if launched else 0.0
+    if not current and weights is WEIGHTS_UPCOMING:
+        weights = WEIGHTS_UPCOMING_NO_CURRENT
     # ``scope`` (styles): measure shares / averages within it - a sub category.
     scoped = trend if scope is None else {st: trend[st] for st in scope if st in trend}
     t_now, t_before = _trend_totals(scoped)
@@ -853,7 +1049,12 @@ def _rank_attribute(attr, joined, joined_all, season_total, all_total, mu, mom, 
         now_per_style = (now_units + PRIOR_STYLES * mu_now) / (active + PRIOR_STYLES) if current else 0.0
         ref_conf = min(1.0, n / 5) * min(1.0, units / 200)
         now_conf = min(1.0, active / 5) * min(1.0, now_units / 100)
-        confidence = (now_conf if weights is WEIGHTS else (ref_conf + now_conf) / 2) if current else ref_conf
+        # Both seasons are ranked on current sales, so the evidence behind
+        # them is current sales (was: the upcoming one averaged last season's).
+        confidence = now_conf if current else ref_conf
+        new_units = [launch[s] for s in members if s in launch]
+        launch_per = ((sum(new_units) + PRIOR_STYLES * mu_launch) / (len(new_units) + PRIOR_STYLES)
+                      if new_units else None)
         rows.append({
             "value": str(value), "units": int(round(units)), "styles": n, "share": round(float(share) * 100, 1),
             "lift": round(float(lift), 2), "perStyle": round(float(per_style), 1), "perStyleRaw": round(float(per_style_raw), 1),
@@ -863,6 +1064,9 @@ def _rank_attribute(attr, joined, joined_all, season_total, all_total, mu, mom, 
             "nowUnits": int(round(now_units)), "nowPerStyle": round(float(now_per_style), 1),
             "lastSeason": bool(has_ref),
             "stage": None if stage_of is None else stage_of.get(str(value), "none"),
+            "offSeason": off_season.get(str(value)),
+            "launches": len(new_units),
+            "launchPerDesign": None if launch_per is None else round(float(launch_per), 1),
         })
     if not rows:
         return []
@@ -882,6 +1086,7 @@ def _rank_attribute(attr, joined, joined_all, season_total, all_total, mu, mom, 
         "trend": rank("trend"),
         "nowPerStyle": rank("nowPerStyle"),
         "nowShare": rank("nowShare"),
+        "launch": rank("launchPerDesign", lambda r: r["launches"] >= MIN_STYLES),
         # Absolute, not a percentile: "trending" is good even if everything is trending.
         "stage": [STAGE_SCORE.get(r["stage"], 0.5) for r in rows],
     }
@@ -919,6 +1124,13 @@ def _reasons(r: dict) -> str:
              "out": "out of trend (far below its best in the last 6 months)"}.get(r.get("stage") or "")
     if stage:
         parts.append(stage)
+    if r.get("launches", 0) >= MIN_STYLES and r.get("launchPerDesign") is not None:
+        parts.append(f"new designs with it sold {r['launchPerDesign']:,.0f} pieces each in their first "
+                     f"{LAUNCH_WEEKS} weeks ({r['launches']} launched)")
+    off = r.get("offSeason")
+    if off:
+        parts.append(f"off-season: last year its share fell from {off['shareBefore']:.1f}% ({off['from']}) "
+                     f"to {off['shareIn']:.1f}% ({off['to']}) - not suggested")
     if r["confidence"] < 0.6:
         parts.append("limited evidence")
     return "; ".join(parts)
@@ -927,12 +1139,15 @@ def _reasons(r: dict) -> str:
 # --------------------------------------------------------------------------- #
 # Opportunities: Sub Category x Colour and Sub Category x Fabric
 # --------------------------------------------------------------------------- #
-def _subcategory_rankings(joined, joined_all, mom, trend, weights, stages=None) -> dict[str, dict]:
+def _subcategory_rankings(joined, joined_all, mom, trend, weights, stages=None, off_season=None,
+                          launch=None) -> dict[str, dict]:
     """{sub category: {"rankings": {attr: rows}, "avgNow", "avgLast"}} - every
     colour / fabric / detail scored with the SAME method as the ranked cards,
-    but within the sub category (its share, its averages). The trend stage is
-    the value's business-wide one (``stages``, _stage_maps)."""
+    but within the sub category (its share, its averages). The trend stage and
+    the off-season mark (``off_season``, _off_season) are the value's
+    business-wide ones."""
     stages = stages or {}
+    off_season = off_season or {}
     out = {}
     trend = trend or {}
     for sc in sorted(v for v in joined_all["subCategory"].unique() if v):
@@ -942,12 +1157,14 @@ def _subcategory_rankings(joined, joined_all, mom, trend, weights, stages=None) 
         mu = season_total / max(1, len(j_sc))
         rankings = {attr: _rank_attribute(attr, j_sc, a_sc, season_total, all_total, mu, mom,
                                           trend=trend, weights=weights, scope=list(a_sc.index),
-                                          stage_of=stages.get(attr))
+                                          stage_of=stages.get(attr), off_season=off_season.get(attr),
+                                          launch=launch)
                     for attr in DIRECTION if attr in a_sc.columns}
         now_units = sum(trend.get(st, (0.0, 0.0))[0] for st in a_sc.index)
         active = sum(1 for st in a_sc.index if _active(trend.get(st, (0.0, 0.0))))
         sc_stage = stages["subCategory"].get(sc, "none") if "subCategory" in stages else None
-        out[sc] = {"rankings": rankings, "avgNow": now_units / max(1, active), "avgLast": mu, "stage": sc_stage}
+        out[sc] = {"rankings": rankings, "avgNow": now_units / max(1, active), "avgLast": mu, "stage": sc_stage,
+                   "offSeason": off_season.get("subCategory", {}).get(sc)}
     return out
 
 
@@ -1588,7 +1805,8 @@ def _grid_id() -> str:
 
 
 # Bump when the training rows change, so saved settings get re-tuned.
-_TRAINING_ROWS_VERSION = "2026-10-10 full seasons only, dashboard sub category names, report-week trend stage features, top-pick check"
+_TRAINING_ROWS_VERSION = ("2026-10-10 full seasons only, dashboard sub category names, report-week trend stage features, "
+                          "top-pick check; 2026-12-28 Diwali-aligned S4/S1")
 
 
 def _style_folds(style, n_folds: int) -> list:
@@ -1683,6 +1901,7 @@ def _products(block: dict, sc_rank: dict, model, code: str, joined_all, stages: 
       steam or saturated - never one of the "use" values."""
     import pandas as pd
     opps = block.get("opportunities", [])
+    brief = "newDesign" in block          # the upcoming season's new-design brief
     existing = set(zip(joined_all["subCategory"], joined_all["colour"], joined_all["fabric"]))
     category_of = joined_all.groupby("subCategory")["category"].agg(lambda c: c.mode().iloc[0] if not c.mode().empty else "")
 
@@ -1698,17 +1917,32 @@ def _products(block: dict, sc_rank: dict, model, code: str, joined_all, stages: 
         r = info["rankings"]
         mine = [o for o in opps if o["subCategory"] == sc]
         make_more = [o for o in mine if o["type"] == "gap"][:2]
+        # New-design brief (upcoming season): a product with too few designs
+        # selling to rank a feature inside it takes the business-wide ranking
+        # instead - only values this product has used before (marked fromAll).
+        made_here = joined_all[joined_all["subCategory"] == sc] if brief else None
+
+        def fallback(attr: str) -> list[dict]:
+            if not brief or attr not in made_here.columns:
+                return []
+            seen = set(made_here[attr]) - {""}
+            return [x for x in block["rankings"].get(attr, []) if x["value"] in seen and usable(x)]
+
         use = {}
         for attr, k in (("colour", CARD_COLOURS), ("fabric", CARD_FABRICS)):
             rows = [x for x in r.get(attr, []) if usable(x)]
+            from_all = not rows
+            if from_all:
+                rows = fallback(attr)
             chosen = rows[:k]
             for o in make_more:   # a Make more value is always one to use
                 if o["attribute"] == attr and o["value"] not in {x["value"] for x in chosen}:
                     chosen += [x for x in rows if x["value"] == o["value"]]
-            use[attr] = [{"value": x["value"], "stage": x.get("stage"), "trend": x["trend"]} for x in chosen]
+            use[attr] = [{"value": x["value"], "stage": x.get("stage"), "trend": x["trend"],
+                          **({"fromAll": True} if from_all else {})} for x in chosen]
         details = {}
         for attr in CARD_DETAILS:
-            best = next((x for x in r.get(attr, []) if usable(x)), None)
+            best = next((x for x in r.get(attr, []) if usable(x)), None) or next(iter(fallback(attr)), None)
             if best:
                 details[attr] = best["value"]
 
@@ -1717,8 +1951,10 @@ def _products(block: dict, sc_rank: dict, model, code: str, joined_all, stages: 
         mixes = []
         if model and use["colour"] and use["fabric"]:
             cat = category_of.get(sc, "") or "Unknown"
-            wide_c = [x for x in r.get("colour", []) if usable(x)][:12]
-            wide_f = [x for x in r.get("fabric", []) if usable(x)][:6]
+            # The same source as the listed values: the product's own ranking,
+            # or the business-wide fallback when they came from all products.
+            wide_c = ([x for x in r.get("colour", []) if usable(x)] or fallback("colour"))[:12]
+            wide_f = ([x for x in r.get("fabric", []) if usable(x)] or fallback("fabric"))[:6]
             listed = {(c["value"], f["value"]) for c in use["colour"] for f in use["fabric"]}
             cands = [{"season": code, "category": cat, "subCategory": sc, "colour": c["value"], "fabric": f["value"],
                       **{k: details.get(k, "Unknown") for k in CARD_DETAILS}, "priceBand": 2.0, "ageQuarters": 2.0,
@@ -1727,9 +1963,10 @@ def _products(block: dict, sc_rank: dict, model, code: str, joined_all, stages: 
                       "colourStage": c.get("stage") or "none", "fabricStage": f.get("stage") or "none"}
                      for c in wide_c for f in wide_f]
             cdf = pd.DataFrame(cands)
-            cdf["predicted"] = model["model"].predict(cdf[_FEATURES + _NUMERIC]).clip(0, model["cap"])
-            avg = float(cdf["predicted"].mean())
-            cdf = cdf[[(x.colour, x.fabric) in listed for x in cdf.itertuples()]].sort_values("predicted", ascending=False)
+            if not cdf.empty:
+                cdf["predicted"] = model["model"].predict(cdf[_FEATURES + _NUMERIC]).clip(0, model["cap"])
+                avg = float(cdf["predicted"].mean())
+                cdf = cdf[[(x.colour, x.fabric) in listed for x in cdf.itertuples()]].sort_values("predicted", ascending=False)
             for x in cdf.head(CARD_MIXES).itertuples():
                 vs = (float(x.predicted) / avg - 1) * 100 if avg > 0 else 0.0
                 mixes.append({"colour": x.colour, "fabric": x.fabric, "tried": (sc, x.colour, x.fabric) in existing,

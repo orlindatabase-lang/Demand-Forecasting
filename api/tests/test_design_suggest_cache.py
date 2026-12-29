@@ -27,6 +27,9 @@ def test_saved_result_is_reused_only_for_the_same_data(tmp_path, monkeypatch):
     assert design_suggest._load_result(built) == value
     assert design_suggest._load_result(NS(SNAPSHOT_DATE=date(2026, 11, 3), FORECAST_SNAPSHOT="2026-11-02")) is None
     assert design_suggest._load_result(NS(SNAPSHOT_DATE=date(2026, 11, 2), FORECAST_SNAPSHOT="2026-11-01")) is None
+    # A result built by older code (another method version, or none) is rebuilt.
+    monkeypatch.setattr(design_suggest, "_METHOD_VERSION", "newer method")
+    assert design_suggest._load_result(built) is None
 
 
 def test_an_unavailable_result_is_not_saved(tmp_path, monkeypatch):

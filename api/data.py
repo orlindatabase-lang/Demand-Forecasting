@@ -100,7 +100,13 @@ FORECAST_BLEND = float(os.getenv("FORECAST_BLEND", "0.1"))
 FESTIVAL_ON = os.getenv("FESTIVAL_ON", "runrate").strip().lower()
 # Running week shown as actual so far + this pace (Gross units per day over the
 # last N days of data) for the days left - see _compute_weekly_grid().
-RUNNING_WEEK_PACE_DAYS = int(os.getenv("RUNNING_WEEK_PACE_DAYS", "7"))
+# 0 = off (2026-12-11, user-requested: the forecast stays the same all week and
+# only the actual sale moves every day). Was 7.
+RUNNING_WEEK_PACE_DAYS = int(os.getenv("RUNNING_WEEK_PACE_DAYS", "0"))
+# The forecast is made from completed report weeks only (1-7, 8-15, 16-23,
+# 24-month end): a week is used once the sales reach this many days past its
+# last day - see _forecast_through().
+WEEK_SETTLE_DAYS = int(os.getenv("WEEK_SETTLE_DAYS", "1"))
 # Naive run-rate = Gross units of the last RUNRATE_DAYS days, per week
 # (2026-10-19, user-approved: 60, was 35). Walk-forward backtest, 6 cutoffs
 # May-Sep 2026, 50/50 blend: weekly-total error 22.7% -> 21.4%, Sub Category
@@ -479,6 +485,16 @@ def _running_pace_days(snap: date, lookback: int = 28) -> list[str]:
     if len(quiet) < RUNNING_WEEK_PACE_DAYS:
         quiet = [snap - timedelta(days=i) for i in range(RUNNING_WEEK_PACE_DAYS)]
     return [d.isoformat() for d in quiet]
+
+
+def _forecast_through(snap: date) -> date:
+    """Last day of the newest completed report week: the last day of sales the
+    forecast is made from (2026-12-11, user-requested: sales refresh every day,
+    the forecast only when a 1-7 / 8-15 / 16-23 / 24-end week is complete). With
+    WEEK_SETTLE_DAYS = 1, week 8-15 is used once the sales of the 16th are in."""
+    day = snap - timedelta(days=WEEK_SETTLE_DAYS)
+    start, end = next(c for c in _month_chunks(day.year, day.month) if c[0] <= day <= c[1])
+    return end if day == end else start - timedelta(days=1)
 
 
 def _forecast_week_start(snap_date: date, w: int) -> date:
@@ -871,6 +887,32 @@ def _backtest_model_accuracy(
     return model_pct, naive_pct, used, sku_accuracy, sku_week_pred, latest_week_pct, latest_week_iso
 
 
+def _report_week_parts(through: date, count: int) -> list[tuple[date, date, list[tuple[int, int, float]]]]:
+    """The ``count`` report weeks (1-7, 8-15, 16-23, 24-month end) after
+    ``through``, the last day of a completed one: (first day, last day, parts).
+    A part is (index into the model's weekly forecast, days, multiplier); a
+    negative index is the model week already running, which has no model value."""
+    served0 = _forecast_week_start(through, 0)
+    out = []
+    start = through + timedelta(days=1)
+    while len(out) < count:
+        end = next(e for s, e in _month_chunks(start.year, start.month) if s == start)
+        days: dict[date, int] = {}
+        for i in range((end - start).days + 1):
+            d = start + timedelta(days=i)
+            monday = d - timedelta(days=d.weekday())
+            days[monday] = days.get(monday, 0) + 1
+        out.append((start, end, [((m - served0).days // 7, n, _forecast_mult(through, m)) for m, n in days.items()]))
+        start = end + timedelta(days=1)
+    return out
+
+
+def _report_week_value(parts: list[tuple[int, int, float]], model_weekly: list[float], naive_week: float) -> float:
+    """A report week's forecast as the Weekly Sales Report shows it."""
+    return sum(_blend(model_weekly[k] if 0 <= k < len(model_weekly) else None, naive_week, mult) * n / 7
+               for k, n, mult in parts)
+
+
 # Signed accuracy, bias and units behind DESIGN_HORIZON_ACCURACY, whose values stop at 0
 # (2026-11-24: "0" hid how far off the first weeks were).
 DESIGN_HORIZON_DETAIL: dict[int, dict] = {}
@@ -894,10 +936,15 @@ def _backtest_design_model_accuracy(
     not the NET-filtered ``sales`` local variable, so the ground truth
     matches what the model was actually trained to predict.
 
+    Since 2026-12-11 (user-requested) it follows the forecast itself: one
+    forecast per completed report week (_forecast_through()), made from the
+    sales up to that week's last day and the newest model saved by then, and
+    scored on the report weeks 1-7, 8-15, 16-23 and 24-month end.
+
     Returns (design_pct, snapshots_used, design_model_hist, tier_accuracy):
       - design_pct: pooled, volume-weighted accuracy (same formula as
         _backtest_model_accuracy's model_pct), across every matured week.
-      - design_model_hist: {design_no: {week_start_iso: model_pred}} — real
+      - design_model_hist: {design_no: {monday_iso: model_pred}} — real
         backtested design-level predictions, used by _aggregate_group_series()
         in place of a summed-SKU historical estimate wherever available.
       - tier_accuracy: same accuracy, broken out per catalog tier — see
@@ -917,53 +964,75 @@ def _backtest_design_model_accuracy(
             return date.min
 
     files = sorted(
-        cache_dir.glob("lgbm_design_forecasts_d*_*.json"), key=_snap_date
+        cache_dir.glob("lgbm_design_forecasts_d*_*.json"), key=lambda f: (_snap_date(f), f.name)
     )[-_BACKTEST_MAX_SNAPSHOTS:]
+    by_date = {_snap_date(f): f for f in files if _snap_date(f) > date.min}   # the newest version of each day
+
+    # A recursive cache cannot validate the new direct model.  Keep the
+    # historical files for the long-run first-week score, but publish
+    # horizon accuracy only for the active direct-model version.
+    import lgbm_forecast
+    active_prefix = f"lgbm_design_forecasts_{lgbm_forecast._DESIGN_CACHE_VERSION}_"
+
+    # Pre-aggregate actuals once per report week.
+    day = pd.to_datetime(sales["order_date"]).dt.normalize()
+    week_of = {d: next(a for a, b in _month_chunks(d.year, d.month) if a <= d.date() <= b) for d in day.unique()}
+    actual_by_week = {w: g.droplevel(0).to_dict()
+                      for w, g in sales.groupby([day.map(week_of), "DESIGN_NO"])["qty"].sum().groupby(level=0)}
+
+    def _matured(end: date) -> bool:
+        return pd.Timestamp(end) + timedelta(days=MATURATION_DAYS) < snap
 
     design_model_hist: dict[str, dict[str, float]] = {}
     week_data: dict[tuple[str, str], dict[str, float]] = {}
     used_weeks: set[str] = set()
-    for f in files:
-        try:
-            snap_date = date.fromisoformat(f.stem.rsplit("_", 1)[-1])
-        except ValueError:
+    horizon_err: dict[int, float] = {}
+    horizon_act: dict[int, float] = {}
+    horizon_pred: dict[int, float] = {}
+    through = _forecast_through(min(by_date, default=snap.date()) + timedelta(days=WEEK_SETTLE_DAYS))
+    while True:
+        parts = _report_week_parts(through, DIRECT_FORECAST_WEEKS)
+        if not _matured(parts[0][1]):
+            break   # this week hasn't ended, or its actuals haven't matured yet
+        made, through = through, parts[0][1]
+        src = max((d for d in by_date if d <= made), default=None)
+        if src is None or (made - src).days > _PREVIOUS_MODEL_MAX_AGE_DAYS:
             continue
-
-        week1_start = _forecast_week_start(snap_date, 0)
-        week1_end = week1_start + timedelta(days=6)
-        if pd.Timestamp(week1_end) + timedelta(days=MATURATION_DAYS) >= snap:
-            continue  # week hasn't calendar-ended, or its actuals haven't matured yet
-
         try:
-            forecasts = _json.loads(f.read_text())
-        except Exception:
+            forecasts = _json.loads(by_date[src].read_text())
+        except Exception:  # noqa: BLE001 - a corrupt file is just "nothing saved"
             continue
         if not forecasts:
             continue
-
-        wk_sales = sales[
-            (sales["order_date"] >= pd.Timestamp(week1_start))
-            & (sales["order_date"] <= pd.Timestamp(week1_end))
-        ]
-        actual = wk_sales.groupby("DESIGN_NO")["qty"].sum()
-
+        shift = (_forecast_week_start(made, 0) - _forecast_week_start(src, 0)).days // 7
+        active = by_date[src].name.startswith(active_prefix)
         naive_week, _ = _robust_runrate(
-            sales[sales["order_date"] <= pd.Timestamp(snap_date)], pd.Timestamp(snap_date), "DESIGN_NO",
+            sales[sales["order_date"] < pd.Timestamp(made) + pd.Timedelta(days=1)], pd.Timestamp(made), "DESIGN_NO",
         )
-
-        mult = _forecast_mult(snap_date, week1_start)
-        week_iso = week1_start.isoformat()
+        mondays = [m for m in (_forecast_week_start(made, w) for w in (0, 1)) if _matured(m + timedelta(days=6))]
+        monday_mult = [_forecast_mult(made, m) for m in mondays]
+        week_iso = parts[0][0].isoformat()
         used_weeks.add(week_iso)
-
         for design_no, fc in forecasts.items():
-            dweekly = fc.get("weekly") if fc else None
-            if not dweekly:
+            weekly = ((fc.get("weekly") if fc else None) or [])[shift:]
+            if not weekly:
                 continue
             nw = float(naive_week.get(design_no, 0.0))
-            act = float(actual.get(design_no, 0.0))
-            model_pred = _blend(dweekly[0], nw, mult)
-            week_data[(design_no, week_iso)] = {"model_pred": model_pred, "actual": act}
-            design_model_hist.setdefault(design_no, {})[week_iso] = model_pred
+            for w, (start, end, week_parts) in enumerate(parts):
+                if not _matured(end) or (w and not active):
+                    break
+                act = float(actual_by_week.get(start, {}).get(design_no, 0.0))
+                pred = _report_week_value(week_parts, weekly, nw)
+                if w == 0:
+                    week_data[(design_no, week_iso)] = {"model_pred": pred, "actual": act}
+                if active:
+                    horizon_err[w] = horizon_err.get(w, 0.0) + abs(act - pred)
+                    horizon_act[w] = horizon_act.get(w, 0.0) + act
+                    horizon_pred[w] = horizon_pred.get(w, 0.0) + pred
+            # The report's past model weeks: each from the newest forecast before it.
+            for w, (m, mult) in enumerate(zip(mondays, monday_mult)):
+                if w < len(weekly):
+                    design_model_hist.setdefault(design_no, {})[m.isoformat()] = _blend(weekly[w], nw, mult)
 
     model_err = model_act = 0.0
     for (_design_no, _week_iso), d in week_data.items():
@@ -972,58 +1041,6 @@ def _backtest_design_model_accuracy(
 
     used = len(used_weeks)
     design_pct = max(0, min(100, round((1 - model_err / model_act) * 100))) if model_act > 0 else 0
-    # Score every lead week of the deployed design model, not just week 1.
-    # This is particularly important now that weeks 1..13 are direct model
-    # outputs rather than a recursive tail.  Pre-aggregate actuals once so
-    # enabling this audit does not perform hundreds of full-frame scans.
-    by_week = sales.copy()
-    by_week["_forecast_week"] = (
-        pd.to_datetime(by_week["order_date"]) - pd.to_timedelta(pd.to_datetime(by_week["order_date"]).dt.weekday, unit="D")
-    )
-    actual_by_week = by_week.groupby(["_forecast_week", "DESIGN_NO"])["qty"].sum()
-    horizon_err: dict[int, float] = {}
-    horizon_act: dict[int, float] = {}
-    horizon_pred: dict[int, float] = {}
-    # A recursive cache cannot validate the new direct model.  Keep the
-    # historical files for the long-run week-1 trend above, but publish
-    # horizon accuracy only after the active direct-model version matures.
-    import lgbm_forecast
-    active_prefix = f"lgbm_design_forecasts_{lgbm_forecast._DESIGN_CACHE_VERSION}_"
-    direct_files = [f for f in files if f.name.startswith(active_prefix)]
-    for f in direct_files:
-        try:
-            snap_date = date.fromisoformat(f.stem.rsplit("_", 1)[-1])
-            forecasts = _json.loads(f.read_text())
-        except Exception:
-            continue
-        if not forecasts:
-            continue
-        naive_week, _ = _robust_runrate(
-            sales[sales["order_date"] <= pd.Timestamp(snap_date)], pd.Timestamp(snap_date), "DESIGN_NO",
-        )
-        max_horizon = min(
-            DIRECT_FORECAST_WEEKS,
-            max((len(fc.get("weekly") or []) for fc in forecasts.values()), default=0),
-        )
-        for w in range(max_horizon):
-            week_start = _forecast_week_start(snap_date, w)
-            week_end = week_start + timedelta(days=6)
-            if pd.Timestamp(week_end) + timedelta(days=MATURATION_DAYS) >= snap:
-                continue
-            try:
-                actual = actual_by_week.xs(pd.Timestamp(week_start), level="_forecast_week")
-            except KeyError:
-                actual = pd.Series(dtype="float64")
-            mult = _forecast_mult(snap_date, week_start)
-            for design_no, fc in forecasts.items():
-                weekly = fc.get("weekly") if fc else None
-                if not weekly or w >= len(weekly):
-                    continue
-                act = float(actual.get(design_no, 0.0))
-                pred = _blend(weekly[w], float(naive_week.get(design_no, 0.0)), mult)
-                horizon_err[w] = horizon_err.get(w, 0.0) + abs(act - pred)
-                horizon_act[w] = horizon_act.get(w, 0.0) + act
-                horizon_pred[w] = horizon_pred.get(w, 0.0) + pred
     DESIGN_HORIZON_DETAIL.clear()
     DESIGN_HORIZON_DETAIL.update({
         w + 1: {"accuracy": round((1 - horizon_err[w] / horizon_act[w]) * 100, 1),   # can be negative
@@ -1151,7 +1168,7 @@ def _marketplace_of(channel_name: str, source: str) -> str:
 
 
 def _adjusted_weekly(snap_date: date, lgbm_weekly: list[float] | None,
-                     naive_week: float) -> list[float]:
+                     naive_week: float, as_of: date | None = None) -> list[float]:
     """The next ``_FC_WEEKS`` weeks of demand for one SKU: LightGBM's weekly
     forecast blended with the seasonal-naive weekly run-rate (``FORECAST_BLEND``),
     with the India festival / sale-season uplift applied. This single series is
@@ -1165,12 +1182,15 @@ def _adjusted_weekly(snap_date: date, lgbm_weekly: list[float] | None,
     never worse than off across every FORECAST_BLEND value tested (only 2
     snapshots were scoreable, so this is weak evidence, not proof) — no sign
     of double-counting, so the post-hoc multiplier stays. Re-run the sweep
-    with more accumulated snapshots before revisiting this."""
+    with more accumulated snapshots before revisiting this.
+
+    ``as_of`` = last day of sales the run-rate was made from, when that is not
+    ``snap_date`` itself (see _forecast_through())."""
     series: list[float] = []
     for w in range(_FC_WEEKS):
         ws = _forecast_week_start(snap_date, w)
         model = lgbm_weekly[w] if lgbm_weekly is not None and w < len(lgbm_weekly) else None
-        series.append(_blend(model, naive_week, _forecast_mult(snap_date, ws)))
+        series.append(_blend(model, naive_week, _forecast_mult(as_of or snap_date, ws)))
     return series
 
 
@@ -1259,11 +1279,13 @@ def _design_weekly_series(skus: list[str], fc_weekly: dict[str, list[float]]) ->
 # also", updated only on request): {design: {monday_iso: qty}}. A week keeps the
 # value it first had here, whatever a later refresh or retrain computes, until
 # update_latest_forecast() starts over from the current model. Weeks that newly
-# enter the forecast are added at their first value. The running week's report
-# cell still follows the actual sale and pace (see get_weekly_grid()).
+# enter the forecast are added at their first value.
+# 2026-12-11, user-requested: it also starts over by itself, once, when a report
+# week completes (see _forecast_through() and _publish_model_plan()).
 LATEST_HOLD_FILE = "latest_hold.json"
 _LATEST_HOLD: dict[str, dict[str, float]] = {}
 _LATEST_HOLD_ON = ""  # the day of the last update
+_LATEST_HOLD_THROUGH = ""  # last day of the newest completed week it was made from
 
 
 def _latest_hold_path() -> Path:
@@ -1271,12 +1293,13 @@ def _latest_hold_path() -> Path:
 
 
 def _load_latest_hold() -> None:
-    global _LATEST_HOLD, _LATEST_HOLD_ON
+    global _LATEST_HOLD, _LATEST_HOLD_ON, _LATEST_HOLD_THROUGH
     import json as _json
 
     try:
         saved = _json.loads(_latest_hold_path().read_text())
         _LATEST_HOLD, _LATEST_HOLD_ON = saved["weeks"], saved["heldOn"]
+        _LATEST_HOLD_THROUGH = saved.get("through", "")
     except FileNotFoundError:
         pass
     except Exception as exc:  # noqa: BLE001 - a bad file must not stop the refresh
@@ -1286,12 +1309,13 @@ def _load_latest_hold() -> None:
 def _save_latest_hold() -> None:
     import json as _json
 
-    first = (SNAPSHOT_DATE - timedelta(days=SNAPSHOT_DATE.weekday())).isoformat()
+    running = _forecast_through(SNAPSHOT_DATE) + timedelta(days=1)
+    first = (running - timedelta(days=running.weekday())).isoformat()
     weeks = {d: {w: q for w, q in held.items() if w >= first} for d, held in _LATEST_HOLD.items()}
     path = _latest_hold_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(_json.dumps({"heldOn": _LATEST_HOLD_ON, "weeks": weeks}))
+    tmp.write_text(_json.dumps({"heldOn": _LATEST_HOLD_ON, "through": _LATEST_HOLD_THROUGH, "weeks": weeks}))
     tmp.replace(path)
 
 
@@ -1309,6 +1333,24 @@ def _held_series(design_no: str, series: list[float] | None, record: bool) -> li
             held = _LATEST_HOLD.setdefault(design_no, held)
             held[iso] = qty
         out.append(held.get(iso, qty))
+    return out
+
+
+def _held_running_weeks(design_no: str, naive_week: float) -> dict[str, float]:
+    """The held forecast of the model weeks that began since the forecast was
+    made, so the running report week keeps its forecast while its days pass. A
+    week the model gave no value for is held at the run-rate."""
+    through = _forecast_through(SNAPSHOT_DATE)
+    held = _LATEST_HOLD.setdefault(design_no, {})
+    out = {}
+    ws = through + timedelta(days=1)
+    ws -= timedelta(days=ws.weekday())
+    while ws < _forecast_week_start(SNAPSHOT_DATE, 0):
+        iso = ws.isoformat()
+        if iso not in held:
+            held[iso] = _blend(None, naive_week, _forecast_mult(through, ws))
+        out[iso] = held[iso]
+        ws += timedelta(days=7)
     return out
 
 
@@ -1345,11 +1387,14 @@ def _design_weekly_series_preferred(
     each SKU's own series already is, so it gets the SAME _adjusted_weekly
     treatment here (a design-level naive rate = sum of its SKUs' own naive
     rates) to stay comparable in scale and festival-awareness."""
+    naive_d = sum((naive_week_map or {}).get(s, 0.0) for s in skus)
+    if design_fc:
+        _held_running_weeks(design_no, naive_d)
     if design_fc and design_no in design_fc:
         dseries = design_fc[design_no].get("weekly")
         if dseries:
-            naive_d = sum((naive_week_map or {}).get(s, 0.0) for s in skus)
-            return _held_series(design_no, _adjusted_weekly(SNAPSHOT_DATE, dseries, naive_d), True)
+            return _held_series(design_no, _adjusted_weekly(
+                SNAPSHOT_DATE, dseries, naive_d, _forecast_through(SNAPSHOT_DATE)), True)
     return _held_series(design_no, _design_weekly_series(skus, fc_weekly), bool(design_fc))
 
 
@@ -1540,7 +1585,9 @@ def _load_real_plan(df, forecasts: dict | None = None, design_forecasts: dict | 
     # The baseline portion of the published blend must describe normal demand,
     # not a recent flash sale.  Known event demand is reintroduced only in
     # its matching future weeks by _adjusted_weekly().
-    last35, excluded_runrate_days = _robust_runrate(gross_sales, snap)
+    # Completed report weeks only (2026-12-11) - see _forecast_through().
+    through = _forecast_through(SNAPSHOT_DATE)
+    last35, excluded_runrate_days = _robust_runrate(gross_sales, pd.Timestamp(through))
     if excluded_runrate_days:
         print(f"[data] robust run-rate excluded {len(excluded_runrate_days)} event/spike day(s): "
               f"{', '.join(excluded_runrate_days)}", file=sys.stderr)
@@ -1702,7 +1749,7 @@ def _load_real_plan(df, forecasts: dict | None = None, design_forecasts: dict | 
         # One festival-adjusted, LGBM+run-rate-blended WEEKLY series drives BOTH the
         # headline horizons and the drill-down, so they reconcile and production
         # responds to festival / sale spikes.
-        wseries = _adjusted_weekly(SNAPSHOT_DATE, lgbm_weekly, naive_week)
+        wseries = _adjusted_weekly(SNAPSHOT_DATE, lgbm_weekly, naive_week, through)
         f7 = round(wseries[0])                       # week 1 ≈ 7 days
         f10 = round(wseries[0] + wseries[1] * (3 / 7))  # 1 week + 3 days
         # Sum of each week ROUNDED first (not round-of-the-sum), matching how the
@@ -1853,7 +1900,7 @@ def _load_real_plan(df, forecasts: dict | None = None, design_forecasts: dict | 
         DESIGN_ACCURACY = design_pct
         DESIGN_MODEL_HIST = design_model_hist
         TIER_ACCURACY = tier_accuracy
-        print(f"[data] design-level backtest accuracy over {design_used} snapshot(s): "
+        print(f"[data] design-level backtest accuracy over {design_used} report week(s): "
               f"{design_pct}% ({len(design_model_hist)} designs scored)", file=sys.stderr)
         if tier_accuracy:
             print(f"[data] backtest accuracy by tier: {tier_accuracy}", file=sys.stderr)
@@ -2184,14 +2231,16 @@ _PREVIOUS_MODEL_MAX_AGE_DAYS = 28
 def _load_saved_forecasts(kind: str, snap: date) -> tuple[dict | None, str, bool]:
     """(forecasts, source snapshot ISO, up_to_date) for ``kind``
     ("sku"/"design") from disk: the newest saved forecast with
-    snapshot <= ``snap`` and within _PREVIOUS_MODEL_MAX_AGE_DAYS, of any
-    cache version, week-shifted to line up with ``snap``. ``up_to_date`` is
-    True only for ``snap``'s own forecast of the CURRENT cache version -
-    anything else is served as a stand-in while the model retrains.
+    snapshot <= _forecast_through(``snap``) and within
+    _PREVIOUS_MODEL_MAX_AGE_DAYS, of any cache version, week-shifted to line
+    up with ``snap``. ``up_to_date`` is True only for the newest completed
+    report week's own forecast of the CURRENT cache version - anything else
+    is served as a stand-in while the model retrains.
     (None, "", False) when nothing usable is saved."""
     import json as _json
     import lgbm_forecast
-    found = lgbm_forecast.latest_cached_file(kind, snap.isoformat())
+    through = _forecast_through(snap).isoformat()
+    found = lgbm_forecast.latest_cached_file(kind, through)
     if found is None:
         return None, "", False
     src, path, current_version = found
@@ -2205,7 +2254,7 @@ def _load_saved_forecasts(kind: str, snap: date) -> tuple[dict | None, str, bool
     if not forecasts:
         return None, "", False
     shift = (_forecast_week_start(snap, 0) - _forecast_week_start(src_date, 0)).days // 7
-    return _shift_weekly(forecasts, shift), src, (current_version and src == snap.isoformat())
+    return _shift_weekly(forecasts, shift), src, (current_version and src == through)
 
 
 def _publish_model_plan(df, forecasts: dict, design_forecasts: dict | None,
@@ -2216,6 +2265,12 @@ def _publish_model_plan(df, forecasts: dict, design_forecasts: dict | None,
     run-rate (_adjusted_weekly()), and naive alone only fills in SKUs/weeks
     the model doesn't cover."""
     global ACTIVE_FORECAST_MODEL, _ACTIVE_FORECASTS, _FC_WEEKLY_DESIGN, FORECAST_SNAPSHOT
+    global _LATEST_HOLD, _LATEST_HOLD_ON, _LATEST_HOLD_THROUGH
+    if forecast_snapshot > _LATEST_HOLD_THROUGH and forecast_snapshot == _forecast_through(_snapshot_of(df)).isoformat():
+        # A report week has completed and its model is ready: new Latest
+        # forecast, held until the next one completes.
+        _LATEST_HOLD, _LATEST_HOLD_ON, _LATEST_HOLD_THROUGH = {}, date.today().isoformat(), forecast_snapshot
+        print(f"[data] Latest forecast updated from the weeks up to {forecast_snapshot}", file=sys.stderr)
     _FC_WEEKLY_DESIGN = design_forecasts or {}
     _ACTIVE_FORECASTS = forecasts
     _set_plan(_load_real_plan(df, forecasts=forecasts, design_forecasts=_FC_WEEKLY_DESIGN))
@@ -2225,7 +2280,8 @@ def _publish_model_plan(df, forecasts: dict, design_forecasts: dict | None,
 
 def _train_and_publish(df, snap: date) -> None:
     """Background step: train whichever of the SKU / design models
-    has no saved forecast for ``snap`` yet, save it, then publish. Whatever
+    has no saved forecast for ``snap`` (_forecast_through()) yet, on the sales
+    up to that day, save it, then publish. Whatever
     rebuild() already published (the previous snapshot's model, or naive on
     a cold start) keeps serving until this finishes, and stays in place on
     any failure.
@@ -2244,7 +2300,7 @@ def _train_and_publish(df, snap: date) -> None:
             forecasts = lgbm_forecast.load_cache(s)
             if forecasts is None:
                 print("[data] training LightGBM in background…", file=sys.stderr)
-                forecasts = lgbm_forecast.compute(df)
+                forecasts = lgbm_forecast.compute(df, snap)
                 if forecasts:
                     lgbm_forecast.save_cache(s, forecasts)
             if not forecasts:
@@ -2256,7 +2312,7 @@ def _train_and_publish(df, snap: date) -> None:
             fresh = lgbm_forecast.load_design_cache(s)
             if fresh is None:
                 print("[data] training design-level model in background…", file=sys.stderr)
-                fresh = lgbm_forecast.compute_design(df)
+                fresh = lgbm_forecast.compute_design(df, snap)
                 if fresh:
                     lgbm_forecast.save_design_cache(s, fresh)
             design_forecasts = fresh or design_forecasts
@@ -2339,7 +2395,8 @@ def rebuild() -> dict:
         source = "live" if DATA_SOURCE == "live" else "csv"
         # Re-fit festival/sale multipliers on the latest sales BEFORE the
         # plan (and any training) reads them - see festival.calibrate().
-        festival.calibrate(_daily_gross_units(df))
+        # Completed report weeks only, as the forecast itself.
+        festival.calibrate(_daily_gross_units(df).loc[:_forecast_through(_snapshot_of(df)).isoformat()])
         forecasts = None
         needs_training = False
         if FORECAST_MODEL == "lgbm":
@@ -2373,7 +2430,7 @@ def rebuild() -> dict:
         if needs_training and _LOADED_FROM in ("csv-fallback", "last-good"):
             print(f"[data] not training on {_LOADED_FROM} data", file=sys.stderr)
         elif needs_training and not (_LGBM_THREAD and _LGBM_THREAD.is_alive()):
-            _LGBM_THREAD = threading.Thread(target=_train_and_publish, args=(df, snap), daemon=True)
+            _LGBM_THREAD = threading.Thread(target=_train_and_publish, args=(df, _forecast_through(snap)), daemon=True)
             _LGBM_THREAD.start()
         import cache_sync
         cache_sync.upload_changed()
@@ -2740,7 +2797,7 @@ def _build_week_points(
     forecast: list[ForecastPoint] = []
     for ws in forecast_mondays:
         _mult, event = _week_festival(ws)
-        mult = _forecast_mult(SNAPSHOT_DATE, ws)
+        mult = _forecast_mult(_forecast_through(SNAPSHOT_DATE), ws)
         iso = ws.isoformat()
         qty = max(0, round(fc_by_week[iso])) if iso in fc_by_week else max(0, round(naive_week * mult))
         forecast.append(ForecastPoint(date=ws.isoformat(), qty=qty, event=event))
@@ -2859,6 +2916,9 @@ def _aggregate_group_series(
     for design_no, dskus in by_design.items():
         for wk_iso, v in _design_model_hist_preferred(design_no, dskus, SKU_MODEL_HIST, DESIGN_MODEL_HIST).items():
             model_hist[wk_iso] = model_hist.get(wk_iso, 0.0) + v
+        if _FC_WEEKLY_DESIGN:   # the running week: its held forecast, not a moving one
+            for wk_iso, v in _held_running_weeks(design_no, sum(_NAIVE_WEEK.get(s, 0.0) for s in dskus)).items():
+                model_hist[wk_iso] = model_hist.get(wk_iso, 0.0) + v
     for s in no_design:
         for wk_iso, v in SKU_MODEL_HIST.get(s, {}).items():
             model_hist[wk_iso] = model_hist.get(wk_iso, 0.0) + v
@@ -3963,7 +4023,8 @@ def _compute_weekly_grid(
     # Pace (2026-11-23, user-reported: the week after Diwali was projected at
     # Diwali's pace): the last RUNNING_WEEK_PACE_DAYS days that are not
     # festival / sale days, times each remaining day's festival multiplier.
-    if cur_chunk is not None and SNAPSHOT_DATE >= cur_chunk[0]:
+    # Off by default since 2026-12-11 (RUNNING_WEEK_PACE_DAYS = 0).
+    if RUNNING_WEEK_PACE_DAYS and cur_chunk is not None and SNAPSHOT_DATE >= cur_chunk[0]:
         cur_iso = cur_chunk[0].isoformat()
         done_days = [(cur_chunk[0] + timedelta(days=i)).isoformat()
                      for i in range((min(SNAPSHOT_DATE, cur_chunk[1]) - cur_chunk[0]).days + 1)]
